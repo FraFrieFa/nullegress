@@ -5,6 +5,12 @@
   "type": "module",
   "license": "ISC",
   "bin": { "nullegress": "src/gateway.mjs" },
+  "exports": {
+    "./gateway": "./src/gateway.mjs",
+    "./auth": "./src/auth.mjs",
+    "./admin": "./src/admin.mjs"
+  },
+  "files": ["src"],
   "scripts": {
     "start": "node src/gateway.mjs",
     "admin": "node src/admin.mjs"
