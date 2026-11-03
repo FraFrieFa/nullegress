@@ -43,10 +43,44 @@ export const openDatabase = dbPath => {
     CREATE TABLE IF NOT EXISTS sessions (hash TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id), created INTEGER NOT NULL, last_seen INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS challenges (id TEXT PRIMARY KEY, challenge TEXT NOT NULL, kind TEXT NOT NULL, invite_id TEXT, expires INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS audit (at INTEGER NOT NULL, event TEXT NOT NULL, user_id TEXT, detail TEXT, ip TEXT);
+    -- Backend cookie jars, one per (session, service). FK to sessions with
+    -- ON DELETE CASCADE so a jar cannot outlive its session: logout, idle
+    -- timeout and revocation all drop the backend cookies automatically, which
+    -- also bounds this table's growth. session_hash IS the gateway's sessionId.
+    CREATE TABLE IF NOT EXISTS cookie_jars (session_hash TEXT NOT NULL REFERENCES sessions(hash) ON DELETE CASCADE, service TEXT NOT NULL, cookies TEXT NOT NULL, PRIMARY KEY (session_hash, service));
   `);
   if (dbPath !== ':memory:') fs.chmodSync(dbPath, 0o600);
   return db;
 };
+
+// Durable backing store for the gateway's per-(session, service) cookie jars, so
+// backend logins survive a gateway process restart. Jars hold an untrusted
+// machine's own session cookies (never gateway credentials); they live in the
+// same SQLite file as sessions and are cascade-deleted with their session. The
+// gateway stays storage-agnostic: it only needs { load, save }. Returns null
+// entries for a sessionId with no persisted jar (e.g. the in-memory test auth,
+// whose sessionId has no sessions row), and swallows FK failures so a jar for a
+// non-persisted session degrades to memory rather than throwing.
+export const createJarStore = db => ({
+  load: (sessionHash, service) => {
+    const row = db.prepare('SELECT cookies FROM cookie_jars WHERE session_hash = ? AND service = ?').get(sessionHash, service);
+    if (!row) return null;
+    try { return Object.entries(JSON.parse(row.cookies)); } catch { return null; }
+  },
+  save: (sessionHash, service, entries) => {
+    try {
+      if (!entries.length) {
+        db.prepare('DELETE FROM cookie_jars WHERE session_hash = ? AND service = ?').run(sessionHash, service);
+        return;
+      }
+      db.prepare('INSERT INTO cookie_jars (session_hash, service, cookies) VALUES (?, ?, ?) ON CONFLICT(session_hash, service) DO UPDATE SET cookies = excluded.cookies')
+        .run(sessionHash, service, JSON.stringify(Object.fromEntries(entries)));
+    } catch {
+      // No sessions row for this hash (FK) — nothing to persist; the gateway
+      // keeps using its in-memory jar for the session's lifetime.
+    }
+  },
+});
 
 export const createAdmin = (db, publicOrigin) => {
   const log = (event, userId, detail) => db.prepare('INSERT INTO audit (at, event, user_id, detail) VALUES (?, ?, ?, ?)').run(Date.now(), event, userId ?? null, detail ?? null);

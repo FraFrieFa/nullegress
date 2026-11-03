@@ -156,7 +156,7 @@ const createService = ({ target, useShim = true }) => {
   return { toMachine, packPage, host: targetUrl.host };
 };
 
-export const createGateway = ({ services, trustedPort, auth }) => {
+export const createGateway = ({ services, trustedPort, auth, jarStore }) => {
   if (!auth) throw new Error('The gateway needs an auth system');
   const runtime = new Map(Object.entries(services).map(([name, config]) => [name, {
     ...config,
@@ -166,10 +166,22 @@ export const createGateway = ({ services, trustedPort, auth }) => {
   const jars = new Map();
   const tickets = new Map();
 
+  // Per-(session, service) backend cookie jar. With a jarStore the jar is
+  // hydrated from durable storage on first use (so backend logins survive a
+  // gateway restart) and re-persisted after each backend exchange; without one
+  // it is pure in-memory (previous behaviour). A refresh of the browser page
+  // already kept the login via the same gw_session; this closes the restart gap.
   const jarFor = (sessionId, service) => {
     const key = `${sessionId}/${service}`;
-    if (!jars.has(key)) jars.set(key, new Map());
+    if (!jars.has(key)) {
+      const loaded = jarStore?.load(sessionId, service);
+      jars.set(key, new Map(loaded ?? []));
+    }
     return jars.get(key);
+  };
+  const persistJar = (sessionId, service) => {
+    if (!jarStore) return;
+    jarStore.save(sessionId, service, [...jarFor(sessionId, service)]);
   };
   const issueTicket = (service, user, sessionId) => {
     const now = Date.now();
@@ -254,6 +266,7 @@ export const createGateway = ({ services, trustedPort, auth }) => {
         headers['x-gateway-user'] = user.userName;
         const body = await readBody(req, MAX_BODY);
         const response = await service.toMachine(method, request.path, headers, body, jarFor(user.sessionId, name));
+        persistJar(user.sessionId, name);
         const safe = Object.fromEntries(Object.entries(response.headers)
           .filter(([header]) => !BLOCKED_RESPONSE_HEADERS.has(header))
           .map(([header, value]) => [header, Array.isArray(value) ? value.join(', ') : value]));
@@ -302,6 +315,7 @@ export const createGateway = ({ services, trustedPort, auth }) => {
         if (next.host !== service.host || !validPath(next.pathname + next.search)) break;
         app = next.pathname + next.search;
       }
+      if (ticket?.sessionId) persistJar(ticket.sessionId, name);
       const page = await service.packPage(response.body.toString('utf8'), new URL(app, 'http://x').pathname);
       res.writeHead(200, headers);
       res.end(page);
@@ -316,22 +330,22 @@ export const createGateway = ({ services, trustedPort, auth }) => {
       new Promise((resolve, reject) => trusted.once('error', reject).listen(trustedPort, '127.0.0.1', resolve)),
       ...sandboxes.map((sandbox, index) => new Promise((resolve, reject) => sandbox.once('error', reject).listen(ports[index], '127.0.0.1', resolve))),
     ]),
-    close: () => {
-      for (const server of [trusted, ...sandboxes]) {
-        server.close();
-        server.closeAllConnections();
-      }
-    },
+    close: () => Promise.all([trusted, ...sandboxes].map(server => new Promise(resolve => {
+      server.close(resolve);
+      server.closeAllConnections();
+    }))),
   };
 };
 
 if (process.argv[1] === new URL(import.meta.url).pathname) {
-  const { createAuth, openDatabase } = await import('./auth.mjs');
+  const { createAuth, createJarStore, openDatabase } = await import('./auth.mjs');
   const origin = process.env.PUBLIC_ORIGIN ?? 'http://localhost:8000';
+  const db = openDatabase(process.env.AUTH_DB ?? new URL('./.data/auth.db', import.meta.url).pathname);
   const gateway = createGateway({
     services: JSON.parse(process.env.SERVICES ?? '{"crm":{"target":"http://127.0.0.1:8080","sandboxPort":8001}}'),
     trustedPort: Number(process.env.TRUSTED_PORT ?? 8000),
-    auth: createAuth({ db: openDatabase(process.env.AUTH_DB ?? new URL('./.data/auth.db', import.meta.url).pathname), origin }),
+    auth: createAuth({ db, origin }),
+    jarStore: createJarStore(db),
   });
   await gateway.listen();
   console.log(`Gateway: ${origin}`);
