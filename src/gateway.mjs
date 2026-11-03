@@ -171,11 +171,11 @@ export const createGateway = ({ services, trustedPort, auth }) => {
     if (!jars.has(key)) jars.set(key, new Map());
     return jars.get(key);
   };
-  const issueTicket = (service, user) => {
+  const issueTicket = (service, user, sessionId) => {
     const now = Date.now();
     for (const [key, ticket] of tickets) if (ticket.expires < now) tickets.delete(key);
     const value = crypto.randomBytes(32).toString('base64url');
-    tickets.set(value, { service, user, expires: now + TICKET_MS });
+    tickets.set(value, { service, user, sessionId, expires: now + TICKET_MS });
     return value;
   };
   const redeemTicket = (value, service) => {
@@ -224,7 +224,7 @@ export const createGateway = ({ services, trustedPort, auth }) => {
           + `<p>NullEgress requires <b>Chromium ${MIN_CHROMIUM_MAJOR} or newer</b> (Chrome, Edge, or another Chromium browser). Earlier versions are missing a fix for a network-isolation leak, so the gateway will not serve this application to them.</p>`
           + `<p>${detail} Please update your browser and try again.</p></main></body></html>`);
       }
-      const frameUrl = `${service.sandboxOrigin}${app}${app.includes('?') ? '&' : '?'}${TICKET_PARAM}=${issueTicket(name, user.userName)}`;
+      const frameUrl = `${service.sandboxOrigin}${app}${app.includes('?') ? '&' : '?'}${TICKET_PARAM}=${issueTicket(name, user.userName, user.sessionId)}`;
       res.writeHead(200, {
         'content-type': 'text/html; charset=utf-8',
         'cache-control': 'no-store',
@@ -286,9 +286,12 @@ export const createGateway = ({ services, trustedPort, auth }) => {
     try {
       // Follow the backend's own same-host redirects for the frame document so
       // apps that enter via a redirect chain (e.g. Odoo: / -> /web -> /web/login)
-      // land on a real page. A per-load jar carries session cookies set along the
-      // way. Capped at 5 hops, and never follows a redirect to a different host.
-      const jar = new Map();
+      // land on a real page. Use the SAME per-(session,service) cookie jar as the
+      // /gw data path, so a backend session established by an in-app login (e.g.
+      // POST /web/session/authenticate via NE) is visible when the frame then
+      // navigates to the logged-in page. Capped at 5 hops; never follows to a
+      // different host. Control (non-ticketed) loads get a throwaway jar.
+      const jar = ticket?.sessionId ? jarFor(ticket.sessionId, name) : new Map();
       let app = url.pathname + url.search;
       let response;
       for (let hop = 0; ; hop++) {
