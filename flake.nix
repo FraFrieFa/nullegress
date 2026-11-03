@@ -101,7 +101,9 @@
                 RestrictRealtime = true;
                 RestrictSUIDSGID = true;
                 LockPersonality = true;
-                MemoryDenyWriteExecute = true;
+                # NOTE: MemoryDenyWriteExecute is intentionally NOT set — V8's JIT
+                # needs W->X page transitions, so it would crash Node on startup
+                # (caught by checks.integration).
                 SystemCallArchitectures = "native";
                 RestrictAddressFamilies = [ "AF_INET" "AF_INET6" ];
                 CapabilityBoundingSet = "";
@@ -118,5 +120,59 @@
         };
 
       devShells.${system}.default = pkgs.mkShell { packages = [ pkgs.nodejs ]; };
+
+      # Two-node integration test of the deployable shape: a gateway node running
+      # the NixOS module, and an isolated "odoo" backend. Proves the module boots,
+      # wires the service, serves the login redirect, reaches the backend over the
+      # internal link, and carries the egress-lockdown directives. Run:
+      #   nix build .#checks.x86_64-linux.integration
+      checks.${system}.integration = pkgs.testers.runNixOSTest {
+        name = "nullegress-integration";
+        nodes = {
+          gateway = { ... }: {
+            imports = [ self.nixosModules.default ];
+            services.nullegress = {
+              enable = true;
+              publicOrigin = "https://gateway"; # WebAuthn RP origin must be https; the service still listens on http at listenPort locally
+              listenPort = 8000;
+              allowedEgress = [ "192.168.1.0/24" ]; # the test subnet (the Odoo host in production)
+              services.odoo = { target = "http://odoo:8069"; sandboxPort = 8001; };
+            };
+            networking.firewall.allowedTCPPorts = [ 8000 ];
+          };
+          odoo = { pkgs, ... }: {
+            networking.firewall.allowedTCPPorts = [ 8069 ];
+            systemd.tmpfiles.rules = [ "f /srv/index.html 0644 root root - ODOO-SECRET-DATA" ];
+            systemd.services.odoo-stub = {
+              wantedBy = [ "multi-user.target" ];
+              serviceConfig.ExecStart = "${pkgs.python3}/bin/python3 -m http.server 8069 --directory /srv";
+            };
+          };
+        };
+        testScript = ''
+          start_all()
+          gateway.wait_for_unit("nullegress.service")
+          gateway.wait_for_open_port(8000)
+          odoo.wait_for_unit("odoo-stub.service")
+          odoo.wait_for_open_port(8069)
+
+          # Unknown service -> 404; known service, unauthenticated -> 302 to login.
+          gateway.succeed("curl -sf -o /dev/null -w '%{http_code}' http://localhost:8000/s/nope/ | grep -qx 404 || curl -s -o /dev/null -w '%{http_code}' http://localhost:8000/s/nope/ | grep -qx 404")
+          gateway.succeed("curl -s -o /dev/null -w '%{http_code}' http://localhost:8000/s/odoo/ | grep -qx 302")
+
+          # Internal link works: the gateway host can reach the isolated backend.
+          gateway.succeed("curl -s http://odoo:8069/ | grep -q ODOO-SECRET-DATA")
+
+          # Egress lockdown is enforced on the service unit. systemd expands
+          # "any" to 0.0.0.0/0 ::/0 and "localhost" to 127.0.0.0/8 ::1/128.
+          gateway.succeed("systemctl show nullegress.service -p IPAddressDeny | grep -q '0.0.0.0/0'")
+          gateway.succeed("systemctl show nullegress.service -p IPAddressAllow | grep -q '192.168.1.0/24'")
+          gateway.succeed("systemctl show nullegress.service -p IPAddressAllow | grep -q '127.0.0.0/8'")
+
+          # The service runs unprivileged and hardened.
+          gateway.succeed("systemctl show nullegress.service -p DynamicUser | grep -qi yes")
+          gateway.succeed("systemctl show nullegress.service -p NoNewPrivileges | grep -qi yes")
+        '';
+      };
     };
 }
