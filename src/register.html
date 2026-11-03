@@ -1,0 +1,71 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Accept invite</title>
+<style nonce="{{NONCE}}">
+body{font:16px system-ui,sans-serif;display:grid;place-items:center;min-height:100vh;margin:0;background:#f2f3f5;color:#1c1e21}
+main{background:#fff;padding:32px;border-radius:8px;width:min(400px,calc(100vw - 32px));box-sizing:border-box}
+h1{font-size:22px;margin:0 0 8px}
+label{display:block;margin-top:16px}
+input{width:100%;box-sizing:border-box;padding:10px;font-size:16px;margin-top:4px}
+button{width:100%;padding:12px;font-size:16px;margin-top:16px;cursor:pointer}
+button:disabled{cursor:progress;opacity:.7}
+[hidden]{display:none}
+#status{min-height:24px;margin:12px 0 0;color:#a11}
+</style>
+</head>
+<body>
+<main>
+<h1>Accept invite</h1>
+<div id="invite" hidden>
+<p>Register this device for <strong id="name"></strong>, with access to <strong id="services"></strong>.</p>
+<p>Your sign-in key stays in this device's TPM. Enter the confirmation code you received separately.</p>
+<label for="code">Confirmation code</label>
+<input id="code" autocomplete="off" spellcheck="false">
+<button id="accept" type="button">Accept and register this device</button>
+</div>
+<p id="done" hidden>This device is registered. <a href="/login">Sign in</a></p>
+<p id="status" role="alert"></p>
+</main>
+<script nonce="{{NONCE}}">
+const status = document.getElementById('status');
+const token = location.hash.slice(1);
+history.replaceState(null, '', '/register');
+const post = async (path, body) => {
+  const response = await fetch(path, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+  const data = await response.json();
+  if (!response.ok) throw new Error(data.error);
+  return data;
+};
+post('/auth/invite', { token }).then(invite => {
+  document.getElementById('name').textContent = invite.name;
+  document.getElementById('services').textContent = invite.services.join(', ') || 'no services yet';
+  document.getElementById('invite').hidden = false;
+}).catch(error => { status.textContent = error.message; });
+const accept = document.getElementById('accept');
+const acceptLabel = accept.textContent;
+accept.addEventListener('click', async () => {
+  if (accept.disabled) return;
+  accept.disabled = true;
+  accept.textContent = 'Registering… confirm with Windows Hello';
+  accept.setAttribute('aria-busy', 'true');
+  status.textContent = '';
+  try {
+    const { challengeId, options } = await post('/auth/register/options', { token });
+    const credential = await navigator.credentials.create({ publicKey: PublicKeyCredential.parseCreationOptionsFromJSON(options) });
+    await post('/auth/register/verify', { token, code: document.getElementById('code').value, challengeId, response: credential.toJSON() });
+    document.getElementById('invite').hidden = true;
+    document.getElementById('done').hidden = false;
+  } catch (error) {
+    status.textContent = error.name === 'NotAllowedError' ? 'Registration was cancelled or timed out.' : error.message;
+  } finally {
+    accept.disabled = false;
+    accept.textContent = acceptLabel;
+    accept.removeAttribute('aria-busy');
+  }
+});
+</script>
+</body>
+</html>

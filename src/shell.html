@@ -1,0 +1,92 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>{{SERVICE}}</title>
+<style nonce="{{NONCE}}">
+html,body{margin:0;height:100%;overflow:hidden;overscroll-behavior:none}
+body{position:fixed;inset:0;display:grid;grid-template-rows:4px minmax(0,1fr);background:#0b0f0d;font:13px/1.4 system-ui,-apple-system,"Segoe UI",sans-serif}
+#bar{position:relative;z-index:1;background:#22c55e;outline:0;transition:background .2s}
+#bar.down{background:#ef4444}
+#panel{position:absolute;top:100%;left:50%;display:flex;align-items:center;gap:16px;padding:10px 12px 10px 16px;white-space:nowrap;color:#e7efe9;background:#101613f2;border:1px solid #ffffff1f;border-top:0;border-radius:0 0 12px 12px;box-shadow:0 12px 32px #0006;transform:translate(-50%,-8px);opacity:0;visibility:hidden;transition:opacity .15s,transform .15s,visibility .15s}
+#bar:hover #panel,#bar:focus-within #panel{transform:translate(-50%,0);opacity:1;visibility:visible}
+#brand{font-weight:600;letter-spacing:.02em}
+#state{display:flex;align-items:center;gap:6px;color:#86efac}
+#state::before{content:"";width:7px;height:7px;border-radius:50%;background:currentColor}
+#bar.down #state{color:#fca5a5}
+.dim{color:#9aa8a0}
+#logout{font:inherit;color:inherit;padding:4px 10px;cursor:pointer;background:#ffffff14;border:1px solid #ffffff24;border-radius:7px}
+#logout:hover{background:#ffffff26}
+#logout:focus-visible{outline:2px solid #22c55e;outline-offset:2px}
+iframe{width:100%;height:100%;border:0;display:block;background:#fff}
+@media (prefers-reduced-motion:reduce){#bar,#panel{transition:none}}
+</style>
+</head>
+<body>
+<div id="bar" tabindex="0" role="status" aria-label="NullEgress status">
+<div id="panel">
+<span id="brand">NullEgress</span>
+<span id="state">Isolated</span>
+<span class="dim">{{SERVICE}} · {{USER}}</span>
+<button id="logout" type="button">Sign out</button>
+</div>
+</div>
+<iframe id="app" sandbox="allow-scripts" src="{{FRAME_SRC}}"></iframe>
+<script nonce="{{NONCE}}">
+const frame = document.getElementById('app');
+const MAX_BODY = 20 * 1024 * 1024;
+const bar = document.getElementById('bar');
+const state = document.getElementById('state');
+const setReachable = reachable => {
+  bar.classList.toggle('down', !reachable);
+  state.textContent = reachable ? 'Isolated' : 'Isolated · gateway unreachable';
+};
+const loginPage = `/login?next=${encodeURIComponent(location.pathname)}`;
+const encode = value => {
+  const bytes = new TextEncoder().encode(JSON.stringify(value));
+  let binary = '';
+  for (const byte of bytes) binary += String.fromCharCode(byte);
+  return btoa(binary);
+};
+const decode = value => JSON.parse(new TextDecoder().decode(Uint8Array.from(atob(value), char => char.charCodeAt(0))));
+
+document.getElementById('logout').addEventListener('click', async () => {
+  await fetch('/auth/logout', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
+  location.assign('/login');
+});
+
+window.addEventListener('message', async event => {
+  if (event.source !== frame.contentWindow) return;
+  const message = event.data;
+  if (typeof message !== 'object' || message === null || message.gw !== 1 || !Number.isSafeInteger(message.id)) return;
+  const reply = (data, transfer = []) => frame.contentWindow.postMessage({ gw: 1, id: message.id, ...data }, '*', transfer);
+  const { method, path, headers, body } = message;
+  if (typeof method !== 'string' || typeof path !== 'string' || typeof headers !== 'object' || headers === null
+    || (body !== null && !(body instanceof ArrayBuffer)) || (body && body.byteLength > MAX_BODY)) {
+    return reply({ error: 'invalid request' });
+  }
+  try {
+    const response = await fetch('gw', {
+      method: 'POST',
+      credentials: 'same-origin',
+      redirect: 'error',
+      headers: { 'x-gw-request': encode({ method, path, headers }) },
+      body: body ?? new ArrayBuffer(0),
+    });
+    if (response.status === 401) {
+      location.assign(loginPage);
+      return;
+    }
+    setReachable(true);
+    const meta = response.headers.get('x-gw-response');
+    if (!response.ok || !meta) return reply({ error: 'gateway refused the request' });
+    const data = await response.arrayBuffer();
+    reply({ ...decode(meta), body: data }, [data]);
+  } catch {
+    setReachable(false);
+    reply({ error: 'gateway unavailable' });
+  }
+});
+</script>
+</body>
+</html>

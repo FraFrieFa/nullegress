@@ -1,0 +1,60 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sign in</title>
+<style nonce="{{NONCE}}">
+body{font:16px system-ui,sans-serif;display:grid;place-items:center;min-height:100vh;margin:0;background:#f2f3f5;color:#1c1e21}
+main{background:#fff;padding:32px;border-radius:8px;width:min(360px,calc(100vw - 32px));box-sizing:border-box}
+h1{font-size:22px;margin:0 0 8px}
+button{width:100%;padding:12px;font-size:16px;margin-top:16px;cursor:pointer}
+button:disabled{cursor:progress;opacity:.7}
+#status{min-height:24px;margin:12px 0 0;color:#a11}
+</style>
+</head>
+<body>
+<main>
+<h1>Sign in</h1>
+<p>Use Windows Hello on your registered device.</p>
+<button id="login" type="button">Sign in with Windows Hello</button>
+<p id="status" role="alert"></p>
+</main>
+<script nonce="{{NONCE}}">
+const status = document.getElementById('status');
+const post = async (path, body) => {
+  const response = await fetch(path, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+  const data = await response.json();
+  if (!response.ok) throw new Error(data.error);
+  return data;
+};
+const nextPage = () => {
+  const next = new URLSearchParams(location.search).get('next');
+  return next && /^\/s\/[a-z0-9-]+\/$/.test(next) ? next : null;
+};
+const login = document.getElementById('login');
+const loginLabel = login.textContent;
+login.addEventListener('click', async () => {
+  if (login.disabled) return;
+  login.disabled = true;
+  login.textContent = 'Signing in… confirm with Windows Hello';
+  login.setAttribute('aria-busy', 'true');
+  status.textContent = '';
+  try {
+    const { challengeId, options } = await post('/auth/login/options', {});
+    const credential = await navigator.credentials.get({ publicKey: PublicKeyCredential.parseRequestOptionsFromJSON(options) });
+    await post('/auth/login/verify', { challengeId, response: credential.toJSON() });
+    const next = nextPage();
+    if (next) location.assign(next);
+    else status.textContent = 'Signed in. Open your service link to continue.';
+  } catch (error) {
+    status.textContent = error.name === 'NotAllowedError' ? 'Sign in was cancelled or timed out.' : error.message;
+  } finally {
+    login.disabled = false;
+    login.textContent = loginLabel;
+    login.removeAttribute('aria-busy');
+  }
+});
+</script>
+</body>
+</html>
