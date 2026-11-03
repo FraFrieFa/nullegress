@@ -148,7 +148,7 @@ const createService = ({ target, useShim = true }) => {
       : `${boot}${page}`;
   };
 
-  return { toMachine, packPage };
+  return { toMachine, packPage, host: targetUrl.host };
 };
 
 export const createGateway = ({ services, trustedPort, auth }) => {
@@ -277,10 +277,24 @@ export const createGateway = ({ services, trustedPort, auth }) => {
     const ticket = redeemTicket(url.searchParams.get(TICKET_PARAM), name);
     if (!ticket && !service.control) return res.writeHead(403, headers).end();
     url.searchParams.delete(TICKET_PARAM);
-    const app = url.pathname + url.search;
+    const reqHeaders = ticket ? { 'x-gateway-user': ticket.user } : {};
     try {
-      const response = await service.toMachine('GET', app, ticket ? { 'x-gateway-user': ticket.user } : {}, Buffer.alloc(0));
-      const page = await service.packPage(response.body.toString('utf8'), url.pathname);
+      // Follow the backend's own same-host redirects for the frame document so
+      // apps that enter via a redirect chain (e.g. Odoo: / -> /web -> /web/login)
+      // land on a real page. A per-load jar carries session cookies set along the
+      // way. Capped at 5 hops, and never follows a redirect to a different host.
+      const jar = new Map();
+      let app = url.pathname + url.search;
+      let response;
+      for (let hop = 0; ; hop++) {
+        response = await service.toMachine('GET', app, reqHeaders, Buffer.alloc(0), jar);
+        const location = response.headers.location;
+        if (!(response.status >= 300 && response.status < 400) || !location || hop >= 5) break;
+        const next = new URL(location, `http://${service.host}`);
+        if (next.host !== service.host || !validPath(next.pathname + next.search)) break;
+        app = next.pathname + next.search;
+      }
+      const page = await service.packPage(response.body.toString('utf8'), new URL(app, 'http://x').pathname);
       res.writeHead(200, headers);
       res.end(page);
     } catch {
