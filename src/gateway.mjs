@@ -99,13 +99,24 @@ const createService = ({ target, useShim = true }) => {
   return { toMachine, withShim, host: targetUrl.host };
 };
 
-export const createGateway = ({ services, trustedPort, auth, jarStore }) => {
+const LOOPBACK = new Set(['localhost', '127.0.0.1', '[::1]']);
+const checkSandboxOrigin = (name, sandboxOrigin, publicOrigin) => {
+  const url = new URL(sandboxOrigin);
+  if (url.origin !== sandboxOrigin) throw new Error(`${name}: sandboxOrigin must be a bare origin like https://sandbox.example.com`);
+  if (!publicOrigin) return;
+  const trusted = new URL(publicOrigin);
+  if (url.origin === trusted.origin) throw new Error(`${name}: sandboxOrigin must differ from the public origin`);
+  if (trusted.protocol === 'https:' && url.protocol !== 'https:') throw new Error(`${name}: sandboxOrigin must be https when the public origin is`);
+  if (!LOOPBACK.has(trusted.hostname) && LOOPBACK.has(url.hostname)) throw new Error(`${name}: sandboxOrigin is loopback, so remote browsers cannot load the app; set a public sandbox origin`);
+};
+
+export const createGateway = ({ services, trustedPort, auth, jarStore, publicOrigin }) => {
   if (!auth) throw new Error('The gateway needs an auth system');
-  const runtime = new Map(Object.entries(services).map(([name, config]) => [name, {
-    ...config,
-    ...createService(config),
-    sandboxOrigin: config.sandboxOrigin ?? `http://127.0.0.1:${config.sandboxPort}`,
-  }]));
+  const runtime = new Map(Object.entries(services).map(([name, config]) => {
+    const sandboxOrigin = config.sandboxOrigin ?? `http://127.0.0.1:${config.sandboxPort}`;
+    checkSandboxOrigin(name, sandboxOrigin, publicOrigin);
+    return [name, { ...config, ...createService(config), sandboxOrigin }];
+  }));
   const jars = new Map();
   const tickets = new Map();
 
@@ -289,6 +300,7 @@ if (process.argv[1] === new URL(import.meta.url).pathname) {
     trustedPort: Number(process.env.TRUSTED_PORT ?? 8000),
     auth: createAuth({ db, origin }),
     jarStore: createJarStore(db),
+    publicOrigin: origin,
   });
   await gateway.listen();
   console.log(`Gateway: ${origin}`);

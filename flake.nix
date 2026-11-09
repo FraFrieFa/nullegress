@@ -51,11 +51,12 @@
             };
             services = lib.mkOption {
               description = "Backends to proxy. Each maps a name to the untrusted target and its sandbox port.";
-              example = { crm = { target = "http://10.0.0.2:8069"; sandboxPort = 8001; }; };
+              example = { crm = { target = "http://10.0.0.2:8069"; sandboxPort = 8001; sandboxOrigin = "https://crm.sandbox.example.com"; }; };
               type = lib.types.attrsOf (lib.types.submodule {
                 options = {
                   target = lib.mkOption { type = lib.types.str; description = "Upstream URL of the untrusted service (e.g. Odoo)."; };
                   sandboxPort = lib.mkOption { type = lib.types.port; description = "Loopback port for this service's sandbox origin."; };
+                  sandboxOrigin = lib.mkOption { type = lib.types.str; example = "https://odoo.sandbox.example.com"; description = "Public HTTPS origin browsers load the app frame from. A separate hostname from publicOrigin, with a TLS front forwarding to sandboxPort."; };
                 };
               });
             };
@@ -78,7 +79,7 @@
               environment = {
                 PUBLIC_ORIGIN = cfg.publicOrigin;
                 TRUSTED_PORT = toString cfg.listenPort;
-                SERVICES = builtins.toJSON (lib.mapAttrs (_: s: { inherit (s) target sandboxPort; }) cfg.services);
+                SERVICES = builtins.toJSON (lib.mapAttrs (_: s: { inherit (s) target sandboxPort sandboxOrigin; }) cfg.services);
                 AUTH_DB = "/var/lib/nullegress/auth.db";
               };
               serviceConfig = {
@@ -137,7 +138,7 @@
               publicOrigin = "https://gateway"; # WebAuthn RP origin must be https; the service still listens on http at listenPort locally
               listenPort = 8000;
               allowedEgress = [ "192.168.1.0/24" ]; # the test subnet (the Odoo host in production)
-              services.odoo = { target = "http://odoo:8069"; sandboxPort = 8001; };
+              services.odoo = { target = "http://odoo:8069"; sandboxPort = 8001; sandboxOrigin = "https://sandbox.gateway"; };
             };
             networking.firewall.allowedTCPPorts = [ 8000 ];
           };
@@ -230,7 +231,7 @@
               publicOrigin = "https://gateway";
               listenPort = 8000;
               allowedEgress = [ "192.168.1.0/24" ]; # backend vlan only; attacker (192.168.2.x) excluded
-              services.odoo = { target = "http://odoo:8069"; sandboxPort = 8001; };
+              services.odoo = { target = "http://odoo:8069"; sandboxPort = 8001; sandboxOrigin = "https://sandbox.gateway"; };
             };
             environment.systemPackages = [ pkgs.curl pkgs.dnsutils ];
           };

@@ -48,15 +48,29 @@ contexts, so run behind HTTPS in production.
         enable = true;
         publicOrigin = "https://apps.example.com"; # WebAuthn origin; put a TLS front on 443
         allowedEgress = [ "10.0.0.2" ];             # the Odoo host — everything else denied
-        services.odoo = { target = "http://10.0.0.2:8069"; sandboxPort = 8001; };
+        services.odoo = {
+          target = "http://10.0.0.2:8069";
+          sandboxPort = 8001;
+          sandboxOrigin = "https://odoo.sandbox.example.com"; # the app frame's own hostname
+        };
       };
     }
   ];
 }
 ```
 
-TLS termination on 443 (nginx/caddy → `listenPort`) is intentionally left to the
-operator to keep this module's audit surface small.
+TLS termination on 443 is intentionally left to the operator to keep this
+module's audit surface small. Each service needs two hostnames on the front:
+
+| Hostname | Forwards to |
+|---|---|
+| `publicOrigin` (login, shell, proxy) | `listenPort` |
+| `sandboxOrigin` (the isolated app frame) | that service's `sandboxPort` |
+
+The app frame is deliberately served from a separate origin, so even if the
+browser sandbox failed it could not read the session cookie or the shell. The
+gateway refuses to start if `sandboxOrigin` equals `publicOrigin`, is not https
+while `publicOrigin` is, or is a loopback address behind a non-local public origin.
 
 ## Run locally
 
