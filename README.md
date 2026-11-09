@@ -18,6 +18,33 @@ reviewable surface here stays minimal.
 - The **Odoo host** is fully isolated: no internet, reachable only from the
   gateway.
 
+## What enforces isolation
+
+Only these four layers are security controls. Everything else (the in-frame
+`window.NE` shim, the shell's status bar, any app adapter) is convenience code
+the sandboxed content could replace without gaining anything.
+
+1. **Frame headers** on every sandbox response: `sandbox allow-scripts` (opaque
+   origin: no cookies, no storage, no popups, forms or top navigation), a
+   block-all CSP (`default-src 'none'`, `connect-src 'none'`, images and fonts
+   only as `data:`/`blob:`), and `Connection-Allowlist: ()`, which blocks
+   connections CSP does not cover. The frame comes from its own origin
+   (`sandboxOrigin`), separate from the shell and session cookie.
+2. **The `/s/<service>/gw` endpoint**, the frame's only way out (via
+   postMessage to the shell). Every request must be same-origin, carry a valid
+   session and a grant for that service. The gateway alone picks the destination
+   (the one configured backend), strips credential and forwarding headers, sets
+   `x-gateway-user`, and keeps backend cookies in a server-side jar.
+3. **systemd egress lockdown**: `IPAddressDeny=any` plus `allowedEgress`. Even a
+   gateway bug cannot reach the internet or resolve names outside it.
+4. **WebAuthn sign-in** with a device-bound credential (not synced or backed up)
+   and user verification; invites are split across two channels.
+
+The **Chromium version gate** (`GW_MIN_CHROMIUM`) is a safety net, not a
+security boundary: `Sec-CH-UA` is self-reported, so a user can fake it. It stops
+honest users on a browser that lacks a needed fix. The threat here is the page
+content, which cannot change that header.
+
 ## Ports
 
 | From | To | Port |
@@ -71,6 +98,17 @@ The app frame is deliberately served from a separate origin, so even if the
 browser sandbox failed it could not read the session cookie or the shell. The
 gateway refuses to start if `sandboxOrigin` equals `publicOrigin`, is not https
 while `publicOrigin` is, or is a loopback address behind a non-local public origin.
+
+## Administration
+
+On NixOS the module installs `nullegress-admin`, which runs as the service's own
+user against its database:
+
+```sh
+nullegress-admin invite alice odoo   # prints a link and a code; send them separately
+nullegress-admin list | audit | grant <user> <service> | revoke <user> <service>
+nullegress-admin revoke-credential <id> | disable <user>
+```
 
 ## Run locally
 

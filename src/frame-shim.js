@@ -90,47 +90,4 @@
     put: (path, body, headers) => request({ method: 'PUT', path, headers, body }),
     patch: (path, body, headers) => request({ method: 'PATCH', path, headers, body }),
   };
-
-  // --- make the blocked paths fail loudly, not silently -------------------------
-  // CSP already refuses native egress; these stubs turn the refusal into a clear
-  // error so a frontend author sees "use NE.*" instead of a mystery hang. Storage
-  // is kept in-memory so ordinary app code does not throw on access.
-  const explain = name => () => { throw new TypeError(`${name} is blocked by NullEgress isolation; use window.NE.* instead.`); };
-  try { window.fetch = explain('fetch'); } catch {}
-  try { window.XMLHttpRequest = function () { explain('XMLHttpRequest')(); }; } catch {}
-  try { window.WebSocket = function () { explain('WebSocket')(); }; } catch {}
-  try { window.EventSource = function () { explain('EventSource')(); }; } catch {}
-  try { Object.defineProperty(navigator, 'sendBeacon', { value: () => false, configurable: true }); } catch {}
-
-  const memoryStorage = () => {
-    const storage = {};
-    const hide = (name, value) => Object.defineProperty(storage, name, { value, enumerable: false });
-    hide('getItem', key => Object.prototype.hasOwnProperty.call(storage, key) ? storage[key] : null);
-    hide('setItem', (key, value) => { storage[key] = String(value); });
-    hide('removeItem', key => { delete storage[key]; });
-    hide('clear', () => Object.keys(storage).forEach(key => delete storage[key]));
-    hide('key', index => Object.keys(storage)[index] ?? null);
-    Object.defineProperty(storage, 'length', { get: () => Object.keys(storage).length, enumerable: false });
-    return storage;
-  };
-  const defineGlobal = (name, value) => Object.defineProperty(window, name, { value, configurable: true, writable: true });
-  defineGlobal('localStorage', memoryStorage());
-  defineGlobal('sessionStorage', memoryStorage());
-  defineGlobal('caches', undefined);
-
-  // Cookies stay in the frame's memory (never reach the gateway; the gateway keeps
-  // the backend's real session cookies in its own jar, keyed to the NE session).
-  const cookies = new Map();
-  Object.defineProperty(document, 'cookie', {
-    configurable: true,
-    get: () => [...cookies].map(([name, value]) => `${name}=${value}`).join('; '),
-    set: value => {
-      const [pair, ...attributes] = String(value).split(';');
-      const split = pair.indexOf('=');
-      const name = pair.slice(0, split).trim();
-      const expired = attributes.some(attribute => /^\s*expires=/i.test(attribute) && Date.parse(attribute.split('=')[1]) < Date.now());
-      if (expired) cookies.delete(name);
-      else cookies.set(name, pair.slice(split + 1));
-    },
-  });
 })();

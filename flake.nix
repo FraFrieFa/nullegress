@@ -72,6 +72,14 @@
           };
 
           config = lib.mkIf cfg.enable {
+            environment.systemPackages = [
+              (pkgs.writeShellScriptBin "nullegress-admin" ''
+                exec ${pkgs.systemd}/bin/systemd-run --quiet --wait --pipe --collect \
+                  -p DynamicUser=yes -p User=nullegress -p StateDirectory=nullegress \
+                  -E AUTH_DB=/var/lib/nullegress/auth.db -E PUBLIC_ORIGIN=${cfg.publicOrigin} \
+                  ${cfg.package}/bin/nullegress-admin "$@"
+              '')
+            ];
             systemd.services.nullegress = {
               description = "NullEgress isolation gateway";
               wantedBy = [ "multi-user.target" ];

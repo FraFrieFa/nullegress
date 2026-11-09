@@ -37,12 +37,6 @@ const chromiumMajor = secChUa => {
   return max;
 };
 
-export const openAccessForTests = {
-  handle: async () => false,
-  check: () => ({ userId: 'test', userName: 'test', sessionId: 'test' }),
-  allows: () => true,
-};
-
 export const validPath = path => typeof path === 'string'
   && path.length <= 8192
   && path.startsWith('/')
@@ -65,7 +59,7 @@ const readBody = (req, limit) => new Promise((resolve, reject) => {
   req.on('error', reject);
 });
 
-const createService = ({ target, useShim = true }) => {
+const createService = ({ target }) => {
   const targetUrl = new URL(target);
 
   const toMachine = (method, path, headers, body, jar) => new Promise((resolve, reject) => {
@@ -91,7 +85,6 @@ const createService = ({ target, useShim = true }) => {
   });
 
   const withShim = html => {
-    if (!useShim) return html;
     const boot = `<script>${shim.replace(/<\/script/gi, '<\\/script')}</script>`;
     return /<head\b[^>]*>/i.test(html) ? html.replace(/<head\b[^>]*>/i, whole => `${whole}${boot}`) : `${boot}${html}`;
   };
@@ -239,17 +232,19 @@ export const createGateway = ({ services, trustedPort, auth, jarStore, publicOri
   });
 
   const sandboxes = [...runtime].map(([name, service]) => http.createServer(async (req, res) => {
-    const headers = { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' };
-    if (!service.control) {
-      headers['connection-allowlist'] = '()';
-      headers['content-security-policy'] = `${FRAME_CSP}; sandbox allow-scripts`;
-    }
+    const headers = {
+      'content-type': 'text/html; charset=utf-8',
+      'cache-control': 'no-store',
+      'x-content-type-options': 'nosniff',
+      'connection-allowlist': '()',
+      'content-security-policy': `${FRAME_CSP}; sandbox allow-scripts`,
+    };
     if (req.method !== 'GET' || !validPath(req.url)) return res.writeHead(404, headers).end();
     const url = new URL(req.url, 'http://x');
     const ticket = redeemTicket(url.searchParams.get(TICKET_PARAM), name);
-    if (!ticket && !service.control) return res.writeHead(403, headers).end();
+    if (!ticket) return res.writeHead(403, headers).end();
     url.searchParams.delete(TICKET_PARAM);
-    const reqHeaders = ticket ? { 'x-gateway-user': ticket.user } : {};
+    const reqHeaders = { 'x-gateway-user': ticket.user };
     try {
       // Follow the backend's own same-host redirects for the frame document so
       // apps that enter via a redirect chain (e.g. Odoo: / -> /web -> /web/login)
@@ -257,8 +252,8 @@ export const createGateway = ({ services, trustedPort, auth, jarStore, publicOri
       // /gw data path, so a backend session established by an in-app login (e.g.
       // POST /web/session/authenticate via NE) is visible when the frame then
       // navigates to the logged-in page. Capped at 5 hops; never follows to a
-      // different host. Control (non-ticketed) loads get a throwaway jar.
-      const jar = ticket?.sessionId ? jarFor(ticket.sessionId, name) : new Map();
+      // different host.
+      const jar = jarFor(ticket.sessionId, name);
       let app = url.pathname + url.search;
       let response;
       for (let hop = 0; ; hop++) {
@@ -269,7 +264,7 @@ export const createGateway = ({ services, trustedPort, auth, jarStore, publicOri
         if (next.host !== service.host || !validPath(next.pathname + next.search)) break;
         app = next.pathname + next.search;
       }
-      if (ticket?.sessionId) persistJar(ticket.sessionId, name);
+      persistJar(ticket.sessionId, name);
       const page = service.withShim(response.body.toString('utf8'));
       res.writeHead(200, headers);
       res.end(page);
