@@ -16,8 +16,8 @@ button:disabled{cursor:progress;opacity:.7}
 <body>
 <main>
 <h1>Sign in</h1>
-<p>Use Windows Hello on your registered device.</p>
-<button id="login" type="button">Sign in with Windows Hello</button>
+<p>Use the passkey or security key you registered.</p>
+<button id="login" type="button">Sign in with passkey</button>
 <p id="status" role="alert"></p>
 </main>
 <script nonce="{{NONCE}}">
@@ -37,7 +37,7 @@ const loginLabel = login.textContent;
 login.addEventListener('click', async () => {
   if (login.disabled) return;
   login.disabled = true;
-  login.textContent = 'Signing in… confirm with Windows Hello';
+  login.textContent = 'Signing in… confirm on your device';
   login.setAttribute('aria-busy', 'true');
   status.textContent = '';
   try {

@@ -21,7 +21,7 @@ button:disabled{cursor:progress;opacity:.7}
 <h1>Accept invite</h1>
 <div id="invite" hidden>
 <p>Register this device for <strong id="name"></strong>, with access to <strong id="services"></strong>.</p>
-<p>Your sign-in key stays in this device's TPM. Enter the confirmation code you received separately.</p>
+<p>Your sign-in key stays on this device and is never synced. Enter the confirmation code you received separately.</p>
 <label for="code">Confirmation code</label>
 <input id="code" autocomplete="off" spellcheck="false">
 <button id="accept" type="button">Accept and register this device</button>
@@ -49,7 +49,7 @@ const acceptLabel = accept.textContent;
 accept.addEventListener('click', async () => {
   if (accept.disabled) return;
   accept.disabled = true;
-  accept.textContent = 'Registering… confirm with Windows Hello';
+  accept.textContent = 'Registering… confirm on your device';
   accept.setAttribute('aria-busy', 'true');
   status.textContent = '';
   try {

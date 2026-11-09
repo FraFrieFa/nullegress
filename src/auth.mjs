@@ -3,18 +3,12 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import {
-  SettingsService,
   generateAuthenticationOptions,
   generateRegistrationOptions,
   verifyAuthenticationResponse,
   verifyRegistrationResponse,
 } from '@simplewebauthn/server';
 
-// The software authenticator (6028b017-b1d4-4c02-b4b3-afcdafc96bb2) must stay out of this list.
-const WINDOWS_HELLO_HARDWARE = new Set([
-  '08987058-cadc-4b81-b6e1-30de50dcbe96', // Windows Hello Hardware Authenticator
-  '9ddd1817-af5a-4672-a2b9-3e3dd95000a9', // Windows Hello VBS Hardware Authenticator
-]);
 const INVITE_MS = 15 * 60 * 1000;
 const CHALLENGE_MS = 60 * 1000;
 const IDLE_MS = 15 * 60 * 1000;
@@ -142,18 +136,10 @@ export const createAdmin = (db, publicOrigin) => {
   };
 };
 
-export const createAuth = ({ db, origin, rpName = 'Secure Gateway', unsafeAcceptVirtualAuthenticator = false, rateLimit = 30 }) => {
+export const createAuth = ({ db, origin, rpName = 'Secure Gateway', rateLimit = 30 }) => {
   const parsedOrigin = new URL(origin);
   if (parsedOrigin.protocol !== 'https:' && parsedOrigin.hostname !== 'localhost') throw new Error('WebAuthn needs an https origin');
   const rpID = parsedOrigin.hostname;
-
-  if (!unsafeAcceptVirtualAuthenticator) {
-    SettingsService.setRootCertificates({
-      identifier: 'tpm',
-      certificates: [fs.readFileSync(new URL('./roots/microsoft-tpm-root-2014.crt', import.meta.url))],
-    });
-    if (SettingsService.getRootCertificates({ identifier: 'tpm' }).length === 0) throw new Error('TPM root certificates are missing');
-  }
 
   const log = (event, userId, detail, req) => db.prepare('INSERT INTO audit (at, event, user_id, detail, ip) VALUES (?, ?, ?, ?, ?)')
     .run(Date.now(), event, userId ?? null, detail ?? null, req?.socket.remoteAddress ?? null);
@@ -194,9 +180,6 @@ export const createAuth = ({ db, origin, rpName = 'Secure Gateway', unsafeAccept
   const attestationProblem = info => {
     if (!info.userVerified) return 'user verification is required';
     if (info.credentialDeviceType !== 'singleDevice' || info.credentialBackedUp) return 'synced credentials are not allowed';
-    if (unsafeAcceptVirtualAuthenticator) return null;
-    if (info.fmt !== 'tpm') return `attestation must be TPM, got ${info.fmt}`;
-    if (!WINDOWS_HELLO_HARDWARE.has(info.aaguid)) return `authenticator not allowed: ${info.aaguid}`;
     return null;
   };
 
@@ -262,10 +245,10 @@ export const createAuth = ({ db, origin, rpName = 'Secure Gateway', unsafeAccept
         rpID,
         userName: invite.name,
         userID: Buffer.from(invite.user_id),
-        attestationType: 'direct',
+        attestationType: 'none',
         excludeCredentials: existing.map(row => ({ id: row.id })),
         supportedAlgorithmIDs: [-7, -257],
-        authenticatorSelection: { authenticatorAttachment: 'platform', residentKey: 'required', userVerification: 'required' },
+        authenticatorSelection: { residentKey: 'required', userVerification: 'required' },
       });
       json(res, 200, { challengeId: newChallenge(options.challenge, 'register', invite.id), options });
     },
@@ -298,7 +281,7 @@ export const createAuth = ({ db, origin, rpName = 'Secure Gateway', unsafeAccept
       const problem = attestationProblem(info);
       if (problem) {
         log('register.rejected', invite.user_id, problem, req);
-        return json(res, 403, { error: 'This device is not allowed. A Windows Hello TPM is required.' });
+        return json(res, 403, { error: 'This device is not allowed. Use a device-bound passkey or security key, not a synced passkey.' });
       }
       const claimed = db.prepare('UPDATE invites SET used_at = ? WHERE id = ? AND used_at IS NULL').run(Date.now(), invite.id);
       if (claimed.changes !== 1) return json(res, 404, { error: 'This invite is not valid.' });
