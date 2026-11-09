@@ -90,70 +90,13 @@ const createService = ({ target, useShim = true }) => {
     request.end(body);
   });
 
-  const asset = async (path, cache) => {
-    if (!cache.has(path)) cache.set(path, toMachine('GET', path, {}, Buffer.alloc(0)));
-    const response = await cache.get(path);
-    return response.status === 200 ? response : null;
+  const withShim = html => {
+    if (!useShim) return html;
+    const boot = `<script>${shim.replace(/<\/script/gi, '<\\/script')}</script>`;
+    return /<head\b[^>]*>/i.test(html) ? html.replace(/<head\b[^>]*>/i, whole => `${whole}${boot}`) : `${boot}${html}`;
   };
 
-  const resolveAsset = (reference, base) => {
-    if (/^(data:|blob:|#)/i.test(reference)) return null;
-    const url = new URL(reference, `http://machine${base}`);
-    return url.origin === 'http://machine' ? url.pathname + url.search : null;
-  };
-
-  const inlineCss = async (css, base, cache) => {
-    const references = [...new Set([...css.matchAll(/url\(\s*["']?([^"')]+)["']?\s*\)/g)].map(match => match[1]))];
-    const replacements = new Map();
-    await Promise.all(references.map(async reference => {
-      const path = resolveAsset(reference, base);
-      if (!path) return;
-      const file = await asset(path.split(/[?#]/)[0], cache);
-      if (!file) return;
-      const type = String(file.headers['content-type'] ?? 'application/octet-stream').split(';')[0];
-      replacements.set(reference, `data:${type};base64,${file.body.toString('base64')}`);
-    }));
-    return css.replace(/url\(\s*["']?([^"')]+)["']?\s*\)/g, (whole, reference) =>
-      replacements.has(reference) ? `url("${replacements.get(reference)}")` : resolveAsset(reference, base) ? 'url("data:,")' : whole);
-  };
-
-  const replaceAsync = async (text, pattern, replacer) => {
-    const matches = [...text.matchAll(pattern)];
-    const replaced = await Promise.all(matches.map(replacer));
-    let index = 0;
-    return text.replace(pattern, () => replaced[index++]);
-  };
-
-  const packPage = async (html, base) => {
-    const cache = new Map();
-    let page = html.replace(/<link\b[^>]*\brel=["']?(preload|icon|alternate icon|preconnect|prefetch|dns-prefetch|modulepreload)\b[^>]*>/gi, whole => {
-      const href = whole.match(/\bhref=["']([^"']+)["']/i)?.[1];
-      return href && resolveAsset(href, base) ? '' : whole;
-    });
-    page = await replaceAsync(page, /<script\b([^>]*?)\bsrc=["']([^"']+)["']([^>]*)><\/script>/gi, async match => {
-      const path = resolveAsset(match[2], base);
-      if (!path) return match[0];
-      const file = await asset(path, cache);
-      if (!file) return '';
-      return `<script${match[1]}${match[3]}>${file.body.toString('utf8').replace(/<\/script/gi, '<\\/script')}</script>`;
-    });
-    page = await replaceAsync(page, /<link\b[^>]*\brel=["']?stylesheet["']?[^>]*>/gi, async match => {
-      const href = match[0].match(/\bhref=["']([^"']+)["']/i)?.[1];
-      const path = href && resolveAsset(href, base);
-      if (!path) return match[0];
-      const file = await asset(path, cache);
-      if (!file) return '';
-      const id = match[0].match(/\bid=["']([^"']+)["']/i)?.[1];
-      const css = await inlineCss(file.body.toString('utf8'), path.split('?')[0], cache);
-      return `<style${id ? ` id="${id}"` : ''}>${css.replace(/<\/style/gi, '<\\/style')}</style>`;
-    });
-    const boot = useShim ? `<script>${shim.replace(/<\/script/gi, '<\\/script')}</script>` : '';
-    return /<head\b[^>]*>/i.test(page)
-      ? page.replace(/<head\b[^>]*>/i, whole => `${whole}${boot}`)
-      : `${boot}${page}`;
-  };
-
-  return { toMachine, packPage, host: targetUrl.host };
+  return { toMachine, withShim, host: targetUrl.host };
 };
 
 export const createGateway = ({ services, trustedPort, auth, jarStore }) => {
@@ -316,7 +259,7 @@ export const createGateway = ({ services, trustedPort, auth, jarStore }) => {
         app = next.pathname + next.search;
       }
       if (ticket?.sessionId) persistJar(ticket.sessionId, name);
-      const page = await service.packPage(response.body.toString('utf8'), new URL(app, 'http://x').pathname);
+      const page = service.withShim(response.body.toString('utf8'));
       res.writeHead(200, headers);
       res.end(page);
     } catch {
