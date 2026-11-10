@@ -9,24 +9,13 @@
       pkgs = import nixpkgs { inherit system; };
     in
     {
-      packages.${system}.default = pkgs.buildNpmPackage {
+      packages.${system}.default = pkgs.rustPlatform.buildRustPackage {
         pname = "nullegress";
-        version = "1.0.0";
+        version = "2.0.0";
         src = ./.;
-        npmDepsHash = "sha256-DXQnMsK8c5u0wtqPvMjuFioV0csdboSnFxqmzeHN/tw=";
-        dontNpmBuild = true;
-        # Pure install of runtime deps + source; the service is run with `node src/gateway.mjs`.
-        installPhase = ''
-          runHook preInstall
-          mkdir -p $out/lib/nullegress
-          cp -r src package.json node_modules $out/lib/nullegress/
-          makeWrapper ${pkgs.nodejs}/bin/node $out/bin/nullegress \
-            --add-flags $out/lib/nullegress/src/gateway.mjs
-          makeWrapper ${pkgs.nodejs}/bin/node $out/bin/nullegress-admin \
-            --add-flags $out/lib/nullegress/src/admin.mjs
-          runHook postInstall
-        '';
-        nativeBuildInputs = [ pkgs.makeWrapper ];
+        cargoLock.lockFile = ./Cargo.lock;
+        nativeBuildInputs = [ pkgs.pkg-config ];
+        buildInputs = [ pkgs.openssl ];
       };
 
       nixosModules.default = { config, lib, pkgs, ... }:
@@ -77,7 +66,7 @@
                 exec ${pkgs.systemd}/bin/systemd-run --quiet --wait --pipe --collect \
                   -p DynamicUser=yes -p User=nullegress -p StateDirectory=nullegress \
                   -E AUTH_DB=/var/lib/nullegress/auth.db -E PUBLIC_ORIGIN=${cfg.publicOrigin} \
-                  ${cfg.package}/bin/nullegress-admin "$@"
+                  ${cfg.package}/bin/nullegress admin "$@"
               '')
             ];
             systemd.services.nullegress = {
@@ -110,9 +99,7 @@
                 RestrictRealtime = true;
                 RestrictSUIDSGID = true;
                 LockPersonality = true;
-                # NOTE: MemoryDenyWriteExecute is intentionally NOT set — V8's JIT
-                # needs W->X page transitions, so it would crash Node on startup
-                # (caught by checks.integration).
+                MemoryDenyWriteExecute = true;
                 SystemCallArchitectures = "native";
                 RestrictAddressFamilies = [ "AF_INET" "AF_INET6" ];
                 CapabilityBoundingSet = "";
@@ -128,6 +115,6 @@
           };
         };
 
-      devShells.${system}.default = pkgs.mkShell { packages = [ pkgs.nodejs ]; };
+      devShells.${system}.default = pkgs.mkShell { packages = [ pkgs.cargo pkgs.rustc pkgs.pkg-config pkgs.openssl ]; };
     };
 }

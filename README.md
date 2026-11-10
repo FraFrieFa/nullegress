@@ -113,9 +113,16 @@ nullegress-admin revoke-credential <id> | disable <user>
 ## Run locally
 
 ```sh
-nix run .#default        # or: npm start
-npm run admin            # user/service administration
+nix run .#default                      # or: cargo run --release
+nix run .#default -- admin <command>   # user/service administration
 ```
 
 Environment: `PUBLIC_ORIGIN`, `TRUSTED_PORT`, `SERVICES` (JSON), `AUTH_DB`,
-`GW_MIN_CHROMIUM`.
+`GW_MIN_CHROMIUM`, `GW_RATE_LIMIT` (auth requests per IP per minute, default 30).
+
+The gateway is a single Rust binary (`src/main.rs`): tokio + axum + hyper for
+HTTP, rusqlite for state, webauthn-rs for WebAuthn. The HTML pages and the frame
+shim are compiled into it.
+
+Credentials registered by the earlier Node.js gateway are not readable by this
+version (webauthn-rs stores its own credential format); re-invite those users.
