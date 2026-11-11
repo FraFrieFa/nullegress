@@ -39,7 +39,7 @@ const bar = document.getElementById('bar');
 const state = document.getElementById('state');
 const setReachable = reachable => {
   bar.classList.toggle('down', !reachable);
-  state.textContent = reachable ? 'Isolated' : 'Isolated · gateway unreachable';
+  state.textContent = reachable ? 'Isolated' : 'Isolated · service unreachable';
 };
 const loginPage = `/login?next=${encodeURIComponent(location.pathname)}`;
 const encode = value => {
@@ -88,6 +88,7 @@ window.addEventListener('message', async event => {
       location.assign(loginPage);
       return;
     }
+    if (response.status === 502) throw new Error('backend unavailable');
     setReachable(true);
     const meta = response.headers.get('x-gw-response');
     if (!response.ok || !meta) return reply({ error: 'gateway refused the request' });

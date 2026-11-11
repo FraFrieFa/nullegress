@@ -65,7 +65,7 @@
               (pkgs.writeShellScriptBin "nullegress-admin" ''
                 exec ${pkgs.systemd}/bin/systemd-run --quiet --wait --pipe --collect \
                   -p DynamicUser=yes -p User=nullegress -p StateDirectory=nullegress \
-                  -E AUTH_DB=/var/lib/nullegress/auth.db -E PUBLIC_ORIGIN=${cfg.publicOrigin} \
+                  -E AUTH_DB=/var/lib/nullegress/auth.db -E PUBLIC_ORIGIN=${cfg.publicOrigin} -E SERVICES=${lib.escapeShellArg (builtins.toJSON (lib.mapAttrs (_: s: { inherit (s) target sandboxPort sandboxOrigin; }) cfg.services))} \
                   ${cfg.package}/bin/nullegress admin "$@"
               '')
             ];

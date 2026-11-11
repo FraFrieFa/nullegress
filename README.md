@@ -94,6 +94,12 @@ module's audit surface small. Each service needs two hostnames on the front:
 | `publicOrigin` (login, shell, proxy) | `listenPort` |
 | `sandboxOrigin` (the isolated app frame) | that service's `sandboxPort` |
 
+The front must set `X-Forwarded-For` (Caddy does by default; nginx needs
+`proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for`). The gateway
+trusts that header only from loopback peers and uses its last entry as the
+client address for rate limiting and the audit log. Without it, every client
+shares one rate-limit bucket.
+
 The app frame is deliberately served from a separate origin, so even if the
 browser sandbox failed it could not read the session cookie or the shell. The
 gateway refuses to start if `sandboxOrigin` equals `publicOrigin`, is not https

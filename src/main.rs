@@ -6,7 +6,7 @@ use regex::Regex;
 use rusqlite::{Connection, params, types::ValueRef};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::{collections::HashMap, error::Error, net::SocketAddr, os::unix::fs::{DirBuilderExt, PermissionsExt}, sync::{Arc, LazyLock, Mutex}, time::{Duration, SystemTime, UNIX_EPOCH}};
+use std::{collections::HashMap, error::Error, net::{IpAddr, SocketAddr}, os::unix::fs::{DirBuilderExt, PermissionsExt}, sync::{Arc, LazyLock, Mutex, MutexGuard}, time::{Duration, SystemTime, UNIX_EPOCH}};
 use subtle::ConstantTimeEq;
 use url::Url;
 use webauthn_rs::prelude::{AuthenticationResult, CredentialID, DiscoverableAuthentication, Passkey, PasskeyRegistration, PublicKeyCredential, RegisterPublicKeyCredential, Uuid, Webauthn, WebauthnBuilder};
@@ -19,6 +19,7 @@ const BLOCKED_REQUEST: [&str; 18] = ["host", "cookie", "connection", "content-le
 const BLOCKED_RESPONSE: [&str; 8] = ["set-cookie", "connection", "content-length", "transfer-encoding", "keep-alive", "upgrade", "trailer", "te"];
 const AUTH_PATHS: [&str; 6] = ["/auth/invite", "/auth/register/options", "/auth/register/verify", "/auth/login/options", "/auth/login/verify", "/auth/logout"];
 const MAX_BODY: usize = 20 << 20;
+const MAX_RESPONSE: usize = 64 << 20;
 const TICKET: &str = "__gw_ticket";
 const COOKIE: &str = "__Host-gw_session";
 const CODE_ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
@@ -42,14 +43,17 @@ static SHIM: &str = include_str!("frame-shim.js");
 static SHELL: &str = include_str!("shell.html");
 static LOGIN: &str = include_str!("login.html");
 static REGISTER: &str = include_str!("register.html");
-static RE: LazyLock<[Regex; 6]> = LazyLock::new(|| [r"(?:^|;\s*)__Host-gw_session=([A-Za-z0-9_-]{43})(?:;|$)", r"^/s/([a-z0-9-]+)/(gw)?$", r"(?i)<head\b[^>]*>", r#""([^"]*)";\s*v="(\d+)""#, r"(?i)chromium|chrome|edge", r"^[a-z0-9-]+$"].map(|r| Regex::new(r).unwrap()));
+static RE: LazyLock<[Regex; 5]> = LazyLock::new(|| [r"(?:^|;\s*)__Host-gw_session=([A-Za-z0-9_-]{43})(?:;|$)", r"^/s/([a-z0-9-]+)/(gw)?$", r#""([^"]*)";\s*v="(\d+)""#, r"(?i)chromium|chrome|edge", r"^[a-z0-9-]+$"].map(|r| Regex::new(r).unwrap()));
+static HEAD: LazyLock<[regex::bytes::Regex; 2]> = LazyLock::new(|| [r"(?i)<head\b[^>]*>", r"(?i-u)^(?:\xEF\xBB\xBF)?\s*<!doctype[^>]*>"].map(|r| regex::bytes::Regex::new(r).unwrap()));
 
 struct Service { origin: String, base: Url, host: String }
 struct Ticket { service: String, user: String, sid: String, expires: i64 }
+type Cookie = (String, String, String, Option<i64>);
 struct User { id: String, name: String, sid: String }
 struct Invite { id: String, user_id: String, name: String, code_hash: String }
-struct App { db: Mutex<Connection>, wa: Webauthn, services: HashMap<String, Service>, tickets: Mutex<HashMap<String, Ticket>>, jars: Mutex<HashMap<String, Vec<(String, String)>>>, rate: Mutex<HashMap<String, (i64, u32)>>, rate_limit: u32, min_chromium: u64, client: Client<HttpConnector, Full<Bytes>>, boot: String }
+struct App { db: Mutex<Connection>, wa: Webauthn, services: HashMap<String, Service>, tickets: Mutex<HashMap<String, Ticket>>, rate: Mutex<HashMap<String, (i64, u32)>>, rate_limit: u32, min_chromium: u64, client: Client<HttpConnector, Full<Bytes>>, boot: String }
 
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> { mutex.lock().unwrap_or_else(|e| e.into_inner()) }
 fn now() -> i64 { SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as i64 }
 fn sha256(value: &str) -> String { hex::encode(Sha256::digest(value)) }
 fn token() -> String { B64URL.encode(rand::random::<[u8; 32]>()) }
@@ -58,6 +62,39 @@ fn esc(value: &str) -> String { value.chars().map(|c| if "&<>\"'".contains(c) { 
 fn host_of(url: &Url) -> String { format!("{}{}", url.host_str().unwrap_or(""), url.port().map(|p| format!(":{p}")).unwrap_or_default()) }
 fn valid_path(path: &str) -> bool { path.len() <= 8192 && path.starts_with('/') && !path.starts_with("//") && !path.chars().any(|c| c == '\\' || c <= ' ' || c >= '\u{7f}') }
 fn header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> { headers.get(name).and_then(|v| v.to_str().ok()) }
+fn client_ip(peer: SocketAddr, headers: &HeaderMap) -> String {
+    let forwarded = headers.get_all("x-forwarded-for").iter().last().and_then(|v| v.to_str().ok()?.rsplit(',').next()?.trim().parse::<IpAddr>().ok());
+    forwarded.filter(|_| peer.ip().is_loopback()).unwrap_or(peer.ip()).to_string()
+}
+fn path_matches(cookie: &str, path: &str) -> bool {
+    let path = path.split('?').next().unwrap_or("/");
+    path == cookie || path.starts_with(cookie) && (cookie.ends_with('/') || path[cookie.len()..].starts_with('/'))
+}
+fn parse_set_cookie(set: &str, path: &str) -> Option<Cookie> {
+    let mut parts = set.split(';');
+    let (name, value) = parts.next()?.split_once('=')?;
+    let name = name.trim();
+    if name.is_empty() { return None; }
+    let request = path.split('?').next().unwrap_or("/");
+    let mut cookie_path = request.rfind('/').filter(|&i| i > 0).map_or("/".to_string(), |i| request[..i].to_string());
+    let (mut expires, mut max_age) = (None, None);
+    for attr in parts {
+        let (key, value) = attr.split_once('=').map_or((attr, ""), |(k, v)| (k, v.trim()));
+        match key.trim().to_ascii_lowercase().as_str() {
+            "path" if value.starts_with('/') => cookie_path = value.into(),
+            "expires" => expires = httpdate::parse_http_date(value).ok().map(|t| t.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)),
+            "max-age" => max_age = value.parse::<i64>().ok().map(|s| now().saturating_add(s.saturating_mul(1000))),
+            _ => {}
+        }
+    }
+    Some((name.into(), cookie_path, value.trim().into(), max_age.or(expires)))
+}
+fn load_jar(db: &Connection, sid: &str, service: &str) -> Vec<Cookie> {
+    let stored = db.query_row("SELECT cookies FROM cookie_jars WHERE session_hash = ? AND service = ?", [sid, service], |r| r.get::<_, String>(0)).ok();
+    let mut jar: Vec<Cookie> = stored.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+    jar.retain(|c| c.3.is_none_or(|e| e > now()));
+    jar
+}
 fn csp(nonce: &str, frame: &str) -> String { format!("default-src 'none'; script-src 'nonce-{nonce}'; style-src 'nonce-{nonce}'; connect-src 'self'; {frame}base-uri 'none'; form-action 'none'; frame-ancestors 'none'") }
 
 fn reply(status: u16, headers: &[(&str, &str)], body: impl Into<Body>) -> Response {
@@ -115,7 +152,7 @@ fn check_sandbox_origin(name: &str, origin: &str, public: &Url) -> Res<()> {
 }
 
 fn chromium_major(sec_ch_ua: Option<&str>) -> Option<u64> {
-    RE[3].captures_iter(sec_ch_ua?).filter(|c| RE[4].is_match(&c[1])).filter_map(|c| c[2].parse().ok()).max()
+    RE[2].captures_iter(sec_ch_ua?).filter(|c| RE[3].is_match(&c[1])).filter_map(|c| c[2].parse().ok()).max()
 }
 
 fn active_invite(db: &Connection, token: &Value) -> Option<Invite> {
@@ -142,8 +179,11 @@ fn take_challenge(db: &Connection, id: &Value, kind: &str) -> Option<(String, Op
 
 impl App {
     fn check(&self, headers: &HeaderMap, ip: &str) -> Option<User> {
-        let hash = sha256(RE[0].captures(header(headers, "cookie")?)?.get(1)?.as_str());
-        let db = self.db.lock().unwrap();
+        self.session(sha256(RE[0].captures(header(headers, "cookie")?)?.get(1)?.as_str()), ip)
+    }
+
+    fn session(&self, hash: String, ip: &str) -> Option<User> {
+        let db = lock(&self.db);
         let (id, name, created, seen, disabled): (String, String, i64, i64, Option<i64>) = db.query_row(
             "SELECT s.user_id, u.name, s.created, s.last_seen, u.disabled_at FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.hash = ?",
             [&hash], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))).ok()?;
@@ -157,11 +197,12 @@ impl App {
     }
 
     fn allows(&self, user: &str, service: &str) -> bool {
-        self.db.lock().unwrap().query_row("SELECT 1 FROM access WHERE user_id = ? AND service = ?", [user, service], |_| Ok(())).is_ok()
+        lock(&self.db).query_row("SELECT 1 FROM access WHERE user_id = ? AND service = ?", [user, service], |_| Ok(())).is_ok()
     }
 
     fn limited(&self, ip: &str) -> bool {
-        let mut rate = self.rate.lock().unwrap();
+        let mut rate = lock(&self.rate);
+        if rate.len() > 10_000 { let t = now(); rate.retain(|_, e| t - e.0 <= 60_000); }
         let entry = rate.entry(ip.into()).or_insert((now(), 0));
         if now() - entry.0 > 60_000 { *entry = (now(), 0); }
         entry.1 += 1;
@@ -169,7 +210,7 @@ impl App {
     }
 
     fn issue_ticket(&self, service: &str, user: &User) -> String {
-        let mut tickets = self.tickets.lock().unwrap();
+        let mut tickets = lock(&self.tickets);
         tickets.retain(|_, t| t.expires >= now());
         let value = token();
         tickets.insert(value.clone(), Ticket { service: service.into(), user: user.name.clone(), sid: user.sid.clone(), expires: now() + TICKET_MS });
@@ -177,43 +218,38 @@ impl App {
     }
 
     fn redeem_ticket(&self, value: Option<String>, service: &str) -> Option<Ticket> {
-        let ticket = self.tickets.lock().unwrap().remove(&value?)?;
-        (ticket.service == service && ticket.expires >= now()).then_some(ticket)
-    }
-
-    fn with_jar<R>(&self, sid: &str, service: &str, work: impl FnOnce(&mut Vec<(String, String)>) -> R) -> R {
-        let mut jars = self.jars.lock().unwrap();
-        work(jars.entry(format!("{sid}/{service}")).or_insert_with(|| {
-            let stored: Option<String> = self.db.lock().unwrap().query_row("SELECT cookies FROM cookie_jars WHERE session_hash = ? AND service = ?", [sid, service], |r| r.get(0)).ok();
-            stored.and_then(|s| serde_json::from_str::<serde_json::Map<String, Value>>(&s).ok()).map(|m| m.into_iter().filter_map(|(k, v)| Some((k, v.as_str()?.to_string()))).collect()).unwrap_or_default()
-        }))
+        let ticket = lock(&self.tickets).remove(&value?)?;
+        if ticket.service != service || ticket.expires < now() { return None; }
+        let user = self.session(ticket.sid.clone(), "sandbox")?;
+        self.allows(&user.id, service).then_some(ticket)
     }
 
     async fn to_machine(&self, service: &str, sid: &str, method: &str, path: &str, headers: Vec<(String, String)>, body: Bytes) -> Res<(StatusCode, HeaderMap, Bytes)> {
         let target = &self.services[service];
-        let cookie = self.with_jar(sid, service, |jar| jar.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("; "));
+        let mut jar = load_jar(&lock(&self.db), sid, service);
+        jar.retain(|c| path_matches(&c.1, path));
+        jar.sort_by_key(|c| std::cmp::Reverse(c.1.len()));
+        let cookie = jar.iter().map(|c| format!("{}={}", c.0, c.2)).collect::<Vec<_>>().join("; ");
         let mut request = hyper::Request::builder().method(method).uri(format!("http://{}{path}", target.host)).header("host", &target.host).header("content-length", body.len());
         for (name, value) in &headers { request = request.header(name, HeaderValue::from_bytes(value.as_bytes())?); }
         if !cookie.is_empty() { request = request.header("cookie", cookie); }
         let request = request.body(Full::new(body))?;
         let (parts, body) = tokio::time::timeout(Duration::from_secs(60), async {
             let (parts, body) = self.client.request(request).await?.into_parts();
-            Ok::<_, Box<dyn Error + Send + Sync>>((parts, body.collect().await?.to_bytes()))
+            Ok::<_, Box<dyn Error + Send + Sync>>((parts, Limited::new(body, MAX_RESPONSE).collect().await?.to_bytes()))
         }).await??;
-        self.with_jar(sid, service, |jar| {
-            for set in parts.headers.get_all("set-cookie") {
-                let set = String::from_utf8_lossy(set.as_bytes());
-                let pair = set.split(';').next().unwrap_or("");
-                let Some(split) = pair.find('=').filter(|&i| i > 0) else { continue };
-                let (name, value) = (pair[..split].trim().to_string(), pair[split + 1..].trim().to_string());
-                match jar.iter_mut().find(|(k, _)| *k == name) { Some(entry) => entry.1 = value, None => jar.push((name, value)) }
+        let sets: Vec<Cookie> = parts.headers.get_all("set-cookie").iter().filter_map(|v| parse_set_cookie(&String::from_utf8_lossy(v.as_bytes()), path)).collect();
+        if !sets.is_empty() {
+            let db = lock(&self.db);
+            let mut jar = load_jar(&db, sid, service);
+            for set in sets {
+                jar.retain(|c| (&c.0, &c.1) != (&set.0, &set.1));
+                if set.3.is_none_or(|e| e > now()) { jar.push(set); }
             }
-            let db = self.db.lock().unwrap();
             let _ = if jar.is_empty() { db.execute("DELETE FROM cookie_jars WHERE session_hash = ? AND service = ?", [sid, service]) } else {
-                let cookies = Value::Object(jar.iter().map(|(k, v)| (k.clone(), v.clone().into())).collect()).to_string();
-                db.execute("INSERT INTO cookie_jars (session_hash, service, cookies) VALUES (?, ?, ?) ON CONFLICT(session_hash, service) DO UPDATE SET cookies = excluded.cookies", [sid, service, &cookies])
+                db.execute("INSERT INTO cookie_jars (session_hash, service, cookies) VALUES (?, ?, ?) ON CONFLICT(session_hash, service) DO UPDATE SET cookies = excluded.cookies", [sid, service, &serde_json::to_string(&jar).unwrap_or_default()])
             };
-        });
+        }
         if std::env::var_os("GW_LOG").is_some() { eprintln!("{method} {path} {} {:?}", parts.status.as_u16(), parts.headers.get("content-type")); }
         Ok((parts.status, parts.headers, body))
     }
@@ -262,12 +298,12 @@ impl App {
         let mut headers = vec![];
         for (name, value) in meta["headers"].as_object().ok_or("headers")? {
             let (name, value) = (name.to_lowercase(), value.as_str().ok_or("header")?);
-            if !RE[5].is_match(&name) || value.contains(['\r', '\n']) { return Err("header".into()); }
+            if !RE[4].is_match(&name) || value.contains(['\r', '\n']) { return Err("header".into()); }
             if !BLOCKED_REQUEST.contains(&name.as_str()) { headers.push((name, value.to_string())); }
         }
         headers.push(("x-gateway-user".into(), user.name.clone()));
         let body = Limited::new(req.into_body(), MAX_BODY).collect().await?.to_bytes();
-        let (status, response, body) = self.to_machine(name, &user.sid, method, path, headers, body).await?;
+        let Ok((status, response, body)) = self.to_machine(name, &user.sid, method, path, headers, body).await else { return Ok(reply(502, &[], "")) };
         let safe: serde_json::Map<_, _> = response.keys().filter(|k| !BLOCKED_RESPONSE.contains(&k.as_str()))
             .map(|k| (k.to_string(), response.get_all(k).iter().map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned()).collect::<Vec<_>>().join(", ").into())).collect();
         let meta = B64.encode(json!({ "status": status.as_u16(), "statusText": status.canonical_reason().unwrap_or(""), "headers": safe }).to_string());
@@ -275,7 +311,7 @@ impl App {
     }
 
     async fn sandbox(&self, name: &str, req: Request) -> Response {
-        let headers = [("content-type", "text/html; charset=utf-8"), ("cache-control", "no-store"), ("x-content-type-options", "nosniff"), ("connection-allowlist", "()"), ("content-security-policy", FRAME_CSP)];
+        let headers = [("cache-control", "no-store"), ("x-content-type-options", "nosniff"), ("connection-allowlist", "()"), ("content-security-policy", FRAME_CSP)];
         let raw = req.uri().path_and_query().map_or("/", |p| p.as_str());
         if req.method() != Method::GET || !valid_path(raw) { return reply(404, &headers, ""); }
         let url = Url::parse(&format!("http://x{raw}")).unwrap();
@@ -284,23 +320,29 @@ impl App {
         let mut path = url.path().to_string();
         if !rest.is_empty() { path = format!("{path}?{}", url::form_urlencoded::Serializer::new(String::new()).extend_pairs(rest).finish()); }
         match self.follow(name, &ticket, path).await {
-            Ok(body) => {
-                let html = String::from_utf8_lossy(&body);
-                let at = RE[2].find(&html).map_or(0, |m| m.end());
-                reply(200, &headers, format!("{}{}{}", &html[..at], self.boot, &html[at..]))
+            Ok((status, backend, body)) => {
+                let kind = header(&backend, "content-type").unwrap_or("text/html; charset=utf-8");
+                let status = if status.is_redirection() { 502 } else { status.as_u16() };
+                let body = if kind.to_ascii_lowercase().starts_with("text/html") {
+                    let at = HEAD[0].find(&body).or_else(|| HEAD[1].find(&body)).map_or(0, |m| m.end());
+                    [&body[..at], self.boot.as_bytes(), &body[at..]].concat()
+                } else { body.to_vec() };
+                let mut response = reply(status, &headers, body);
+                if let Ok(kind) = kind.parse() { response.headers_mut().insert("content-type", kind); }
+                response
             }
             Err(_) => reply(502, &headers, ""),
         }
     }
 
-    async fn follow(&self, name: &str, ticket: &Ticket, mut path: String) -> Res<Bytes> {
+    async fn follow(&self, name: &str, ticket: &Ticket, mut path: String) -> Res<(StatusCode, HeaderMap, Bytes)> {
         let base = &self.services[name].base;
         for hop in 0.. {
-            let (status, headers, body) = self.to_machine(name, &ticket.sid, "GET", &path, vec![("x-gateway-user".into(), ticket.user.clone())], Bytes::new()).await?;
-            let next = header(&headers, "location").and_then(|l| base.join(l).ok()).filter(|_| status.is_redirection() && hop < 5);
-            let Some(next) = next.filter(|n| host_of(n) == host_of(base)) else { return Ok(body) };
+            let reply = self.to_machine(name, &ticket.sid, "GET", &path, vec![("x-gateway-user".into(), ticket.user.clone())], Bytes::new()).await?;
+            let next = header(&reply.1, "location").and_then(|l| base.join(l).ok()).filter(|_| reply.0.is_redirection() && hop < 5);
+            let Some(next) = next.filter(|n| host_of(n) == host_of(base)) else { return Ok(reply) };
             let next = format!("{}{}", next.path(), next.query().map(|q| format!("?{q}")).unwrap_or_default());
-            if !valid_path(&next) { return Ok(body); }
+            if !valid_path(&next) { return Ok(reply); }
             path = next;
         }
         unreachable!()
@@ -311,7 +353,7 @@ impl App {
         let json_type = header(&parts.headers, "content-type").is_some_and(|t| t.starts_with("application/json"));
         let result = if header(&parts.headers, "sec-fetch-site") != Some("same-origin") || !json_type { json_reply(403, json!({ "error": "Forbidden" }), None) }
             else if self.limited(ip) {
-                log(&self.db.lock().unwrap(), "rate_limited", None, Some(path), Some(ip));
+                log(&lock(&self.db), "rate_limited", None, Some(path), Some(ip));
                 json_reply(429, json!({ "error": "Too many attempts. Wait a minute." }), None)
             } else {
                 match Limited::new(body, 64 * 1024).collect().await { Ok(body) => self.auth_route(ip, path, &parts.headers, &body.to_bytes()), Err(e) => Err(e) }
@@ -322,13 +364,13 @@ impl App {
     fn auth_route(&self, ip: &str, path: &str, headers: &HeaderMap, body: &[u8]) -> Res {
         if path == "/auth/logout" {
             if let Some(session) = self.check(headers, ip) {
-                let db = self.db.lock().unwrap();
+                let db = lock(&self.db);
                 db.execute("DELETE FROM sessions WHERE hash = ?", [&session.sid])?;
                 log(&db, "logout", Some(&session.id), None, Some(ip));
             }
             return json_reply(200, json!({ "ok": true }), Some(session_cookie("", 0)));
         }
-        let db = self.db.lock().unwrap();
+        let db = lock(&self.db);
         let input = || serde_json::from_slice::<Value>(body);
         let invalid = || json_reply(404, json!({ "error": "This invite is not valid." }), None);
         let audit = |event: &str, user: Option<&str>, detail: &str| log(&db, event, user, Some(detail), Some(ip));
@@ -403,6 +445,7 @@ impl App {
                 if result.backup_eligible() || result.backup_state() { return refuse("credential became synced", Some(&user)); }
                 passkey.update_credential(&result);
                 db.execute("UPDATE credentials SET public_key = ?, counter = ?, last_used = ? WHERE id = ?", params![serde_json::to_vec(&passkey)?, result.counter(), now(), id])?;
+                db.execute("DELETE FROM sessions WHERE last_seen < ? OR created < ?", params![now() - IDLE_MS, now() - SESSION_MS])?;
                 let value = token();
                 db.execute("INSERT INTO sessions (hash, user_id, created, last_seen) VALUES (?, ?, ?, ?)", params![sha256(&value), user, now(), now()])?;
                 audit("login.ok", Some(&user), &id);
@@ -413,11 +456,13 @@ impl App {
     }
 }
 
-fn admin(db: &Connection, origin: &str, args: &[&str]) -> Res<()> {
+fn admin(db: &Connection, origin: &str, known: &[String], args: &[&str]) -> Res<()> {
+    let check = |service: &str| if known.iter().any(|k| k == service) { Ok(()) } else { Err(format!("Unknown service: {service} (configured: {})", known.join(", "))) };
     let user = |name: &str| db.query_row("SELECT id FROM users WHERE name = ?", [name], |r| r.get::<_, String>(0)).map_err(|_| format!("Unknown user: {name}"));
     let end_sessions = |id: &str| db.execute("DELETE FROM sessions WHERE user_id = ?", [id]);
     match args {
         ["invite", name, services, ..] => {
+            services.split(',').try_for_each(check)?;
             let id = user(name).or_else(|_| -> Res<String> {
                 let id = Uuid::new_v4().to_string();
                 db.execute("INSERT INTO users (id, name, created) VALUES (?, ?, ?)", params![id, name, now()])?;
@@ -435,6 +480,7 @@ fn admin(db: &Connection, origin: &str, args: &[&str]) -> Res<()> {
         }))?),
         ["audit", ..] => println!("{}", serde_json::to_string_pretty(&rows(db, "SELECT * FROM audit ORDER BY at DESC LIMIT 50")?)?),
         ["grant", name, service, ..] => {
+            check(service)?;
             let id = user(name)?;
             db.execute("INSERT OR IGNORE INTO access (user_id, service) VALUES (?, ?)", [&id, *service])?;
             log(db, "access.granted", Some(&id), Some(service), None);
@@ -472,15 +518,16 @@ async fn listen(port: u16, router: Router) -> Res<tokio::task::JoinHandle<()>> {
 
 #[tokio::main]
 async fn main() -> Res<()> {
+    unsafe { libc::umask(0o077) };
     let env = |name: &str, default: &str| std::env::var(name).unwrap_or(default.into());
     let origin = env("PUBLIC_ORIGIN", "http://localhost:8000");
     let db = open_db(&env("AUTH_DB", ".data/auth.db"))?;
+    let config: serde_json::Map<String, Value> = serde_json::from_str(&env("SERVICES", r#"{"crm":{"target":"http://127.0.0.1:8080","sandboxPort":8001}}"#))?;
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.first().is_some_and(|a| a == "admin") { return admin(&db, &origin, &args[1..].iter().map(String::as_str).collect::<Vec<_>>()); }
+    if args.first().is_some_and(|a| a == "admin") { return admin(&db, &origin, &config.keys().cloned().collect::<Vec<_>>(), &args[1..].iter().map(String::as_str).collect::<Vec<_>>()); }
 
     let public = Url::parse(&origin)?;
     if public.scheme() != "https" && public.host_str() != Some("localhost") { return Err("WebAuthn needs an https origin".into()); }
-    let config: serde_json::Map<String, Value> = serde_json::from_str(&env("SERVICES", r#"{"crm":{"target":"http://127.0.0.1:8080","sandboxPort":8001}}"#))?;
     let mut services = HashMap::new();
     let mut ports = vec![];
     for (name, service) in config {
@@ -497,7 +544,6 @@ async fn main() -> Res<()> {
         wa: WebauthnBuilder::new(public.host_str().ok_or("origin host")?, &public)?.rp_name("Secure Gateway").build()?,
         services,
         tickets: Default::default(),
-        jars: Default::default(),
         rate: Default::default(),
         rate_limit: env("GW_RATE_LIMIT", "30").parse()?,
         min_chromium: env("GW_MIN_CHROMIUM", "157").parse()?,
@@ -509,7 +555,7 @@ async fn main() -> Res<()> {
     let mut servers = vec![listen(env("TRUSTED_PORT", "8000").parse()?, Router::new().fallback(move |ConnectInfo(addr): ConnectInfo<SocketAddr>, req: Request| {
         let app = trusted.clone();
         async move {
-            let mut response = app.trusted(&addr.ip().to_string(), req).await;
+            let mut response = app.trusted(&client_ip(addr, req.headers()), req).await;
             response.headers_mut().insert("x-content-type-options", HeaderValue::from_static("nosniff"));
             response.headers_mut().insert("referrer-policy", HeaderValue::from_static("no-referrer"));
             response
