@@ -12,11 +12,9 @@ browser sandbox that can reach only the backends you configure.
 - The systemd unit denies all egress except loopback (`127.0.0.1`, `::1`) and
   `allowedEgress`, with no DNS.
 - Users sign in with WebAuthn and are invited by the admin.
-- Chromium 157 or newer only (`GW_MIN_CHROMIUM`). The isolation depends on
+- Current Chrome or Edge only (`GW_MIN_CHROMIUM`). The isolation depends on
   `Connection-Allowlist`, which Firefox and Safari ignore, so the frame would
-  have full network access there. Chromium below 157 still lets a frame open a
-  connection through `<link rel=preconnect>` while it navigates. Until 157
-  reaches stable, this also refuses stable Chrome and Edge.
+  have full network access there.
 
 ## Install (NixOS)
 
