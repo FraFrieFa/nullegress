@@ -110,6 +110,6 @@
           };
         };
 
-      devShells.${system}.default = pkgs.mkShell { packages = [ pkgs.cargo pkgs.rustc pkgs.pkg-config pkgs.openssl ]; };
+      devShells.${system}.default = pkgs.mkShell { packages = [ pkgs.cargo pkgs.rustc pkgs.clippy pkgs.pkg-config pkgs.openssl ]; };
     };
 }

@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 use std::{collections::HashMap, error::Error, net::{IpAddr, SocketAddr}, os::unix::fs::{DirBuilderExt, PermissionsExt}, sync::{Arc, LazyLock, Mutex, MutexGuard}, time::{Duration, SystemTime, UNIX_EPOCH}};
 use subtle::ConstantTimeEq;
 use url::Url;
-use webauthn_rs::prelude::{AuthenticationResult, CredentialID, DiscoverableAuthentication, Passkey, PasskeyRegistration, PublicKeyCredential, RegisterPublicKeyCredential, Uuid, Webauthn, WebauthnBuilder};
+use webauthn_rs::prelude::{AuthenticationResult, DiscoverableAuthentication, Passkey, PasskeyRegistration, PublicKeyCredential, RegisterPublicKeyCredential, Uuid, Webauthn, WebauthnBuilder};
 
 type Res<T = Response> = Result<T, Box<dyn Error + Send + Sync>>;
 
@@ -49,6 +49,7 @@ static HEAD: LazyLock<[regex::bytes::Regex; 2]> = LazyLock::new(|| [r"(?i)<head\
 struct Service { origin: String, base: Url, host: String }
 struct Ticket { service: String, user: String, sid: String, expires: i64 }
 type Cookie = (String, String, String, Option<i64>);
+type CredentialRow = (String, String, Vec<u8>, Option<i64>, Option<i64>);
 struct User { id: String, name: String, sid: String }
 struct Invite { id: String, user_id: String, name: String, code_hash: String }
 struct App { db: Mutex<Connection>, wa: Webauthn, services: HashMap<String, Service>, tickets: Mutex<HashMap<String, Ticket>>, rate: Mutex<HashMap<String, (i64, u32)>>, rate_limit: u32, min_chromium: u64, client: Client<HttpConnector, Full<Bytes>>, boot: String }
@@ -63,7 +64,7 @@ fn host_of(url: &Url) -> String { format!("{}{}", url.host_str().unwrap_or(""), 
 fn valid_path(path: &str) -> bool { path.len() <= 8192 && path.starts_with('/') && !path.starts_with("//") && !path.chars().any(|c| c == '\\' || c <= ' ' || c >= '\u{7f}') }
 fn header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> { headers.get(name).and_then(|v| v.to_str().ok()) }
 fn client_ip(peer: SocketAddr, headers: &HeaderMap) -> String {
-    let forwarded = headers.get_all("x-forwarded-for").iter().last().and_then(|v| v.to_str().ok()?.rsplit(',').next()?.trim().parse::<IpAddr>().ok());
+    let forwarded = headers.get_all("x-forwarded-for").iter().next_back().and_then(|v| v.to_str().ok()?.rsplit(',').next()?.trim().parse::<IpAddr>().ok());
     forwarded.filter(|_| peer.ip().is_loopback()).unwrap_or(peer.ip()).to_string()
 }
 fn path_matches(cookie: &str, path: &str) -> bool {
@@ -383,7 +384,7 @@ impl App {
             "/auth/register/options" => {
                 let Some(invite) = active_invite(&db, &input()?["token"]) else { return invalid() };
                 let existing: Vec<String> = db.prepare("SELECT id FROM credentials WHERE user_id = ? AND revoked_at IS NULL")?.query_map([&invite.user_id], |r| r.get(0))?.collect::<Result<_, _>>()?;
-                let exclude = existing.iter().filter_map(|id| B64URL.decode(id).ok()).map(CredentialID::from).collect();
+                let exclude = existing.iter().filter_map(|id| B64URL.decode(id).ok()).collect();
                 let (challenge, state) = self.wa.start_passkey_registration(Uuid::parse_str(&invite.user_id)?, &invite.name, &invite.name, Some(exclude))?;
                 let mut options = serde_json::to_value(&challenge.public_key)?;
                 options["authenticatorSelection"]["residentKey"] = "required".into();
@@ -429,7 +430,7 @@ impl App {
                 let input = input()?;
                 let refuse = |detail: &str, user: Option<&str>| { audit("login.rejected", user, detail); json_reply(401, json!({ "error": "Login failed." }), None) };
                 let Some((state, _)) = take_challenge(&db, &input["challengeId"], "login") else { return refuse("challenge", None) };
-                let credential: Option<(String, String, Vec<u8>, Option<i64>, Option<i64>)> = input["response"]["id"].as_str().and_then(|id| db.query_row(
+                let credential: Option<CredentialRow> = input["response"]["id"].as_str().and_then(|id| db.query_row(
                     "SELECT c.id, c.user_id, c.public_key, c.revoked_at, u.disabled_at FROM credentials c JOIN users u ON u.id = c.user_id WHERE c.id = ?",
                     [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))).ok());
                 let Some((id, user, stored, revoked, disabled)) = credential else { return refuse("unknown credential", None) };
