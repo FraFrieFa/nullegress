@@ -49,9 +49,6 @@
                 };
               });
             };
-            # Service-level egress lockdown: NullEgress may reach ONLY these hosts
-            # (plus loopback). Set to the Odoo machine's address. Empty = no allow,
-            # so set this in production. Enforced via systemd IPAddressAllow/Deny.
             allowedEgress = lib.mkOption {
               type = lib.types.listOf lib.types.str;
               default = [ ];
@@ -86,7 +83,6 @@
                 WorkingDirectory = "/var/lib/nullegress";
                 Restart = "on-failure";
 
-                # Hardening — small, reviewable, fail-closed.
                 NoNewPrivileges = true;
                 ProtectSystem = "strict";
                 ProtectHome = true;
@@ -103,7 +99,6 @@
                 SystemCallArchitectures = "native";
                 RestrictAddressFamilies = [ "AF_INET" "AF_INET6" ];
                 CapabilityBoundingSet = "";
-                # Egress allow-list: 127.0.0.1/::1 (not 127.0.0.53, so no DNS) + the configured backend(s) only.
                 IPAddressDeny = "any";
                 IPAddressAllow = [ "127.0.0.1/32" "::1/128" ] ++ cfg.allowedEgress;
               };

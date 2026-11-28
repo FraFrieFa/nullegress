@@ -59,10 +59,6 @@ window.addEventListener('message', async event => {
   if (event.source !== frame.contentWindow) return;
   const message = event.data;
   if (typeof message !== 'object' || message === null || message.gw !== 1) return;
-  // Full-page navigation request from the frame (e.g. after an app login). The
-  // frame cannot mint its own ticket or re-pack a page, so it asks the trusted
-  // shell to reload the app at a new path, which re-runs the GET -> fresh ticket
-  // -> shim injection path. Only same-service, same-origin absolute paths are honoured.
   if (typeof message.nav === 'string') {
     if (message.nav[0] === '/' && message.nav[1] !== '/' && !/[\s\\]/.test(message.nav)) {
       location.assign(`${location.pathname}?app=${encodeURIComponent(message.nav)}`);

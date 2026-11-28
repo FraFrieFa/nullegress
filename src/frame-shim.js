@@ -1,25 +1,10 @@
-// NullEgress frame shim — block-all + explicit API.
-//
-// The isolated frame has NO ambient network access: CSP (`connect-src 'none'`,
-// `form-action 'none'`, etc.) and the `Connection-Allowlist: ()` header block
-// every native egress path, and this shim deliberately does NOT re-implement
-// `fetch`, `XMLHttpRequest`, forms, `<img src>` or `<script src>`. The ONE way
-// out is `window.NE`, an explicit generic reverse-proxy call that the frontend
-// invokes on purpose. The gateway (trusted side) authenticates the user, attaches
-// `x-gateway-user`, strips hop-by-hop/credential headers and forwards to the one
-// backend machine. NE knows nothing about the application's routes or semantics:
-// an authenticated user may do whatever the backend lets them. This shim is NOT a
-// security control — it is served into the sandbox and the content can replace it.
-// All enforcement lives in the headers and the gateway.
 (() => {
-  // The single-use frame ticket is in the URL; scrub it so app code never sees it.
   const startUrl = new URL(location.href);
   if (startUrl.searchParams.has('__gw_ticket')) {
     startUrl.searchParams.delete('__gw_ticket');
     history.replaceState(null, '', startUrl.pathname + startUrl.search + startUrl.hash);
   }
 
-  // --- the one egress channel: postMessage to the trusted parent shell ---------
   const pending = new Map();
   let nextId = 1;
   window.addEventListener('message', event => {
@@ -37,19 +22,15 @@
     window.parent.postMessage({ gw: 1, id, method, path, headers, body }, '*', transfer);
   });
 
-  // Normalise a caller-supplied body into an ArrayBuffer (or null). Objects are
-  // JSON-encoded; strings are UTF-8 encoded; ArrayBuffer/TypedArray pass through.
   const toBuffer = (body, headers) => {
     if (body === null || body === undefined) return { body: null, contentType: null };
     if (body instanceof ArrayBuffer) return { body: body.slice(0), contentType: null };
     if (ArrayBuffer.isView(body)) return { body: body.buffer.slice(body.byteOffset, body.byteOffset + body.byteLength), contentType: null };
     if (typeof body === 'string') return { body: new TextEncoder().encode(body).buffer, contentType: null };
-    // Plain value → JSON.
     const hasType = Object.keys(headers).some(name => name.toLowerCase() === 'content-type');
     return { body: new TextEncoder().encode(JSON.stringify(body)).buffer, contentType: hasType ? null : 'application/json' };
   };
 
-  // Decode a reply body on demand; the raw bytes stay available as `.body`.
   const wrapReply = reply => {
     const bytes = reply.body instanceof ArrayBuffer ? reply.body : new ArrayBuffer(0);
     let textCache;
@@ -65,11 +46,6 @@
     };
   };
 
-  // --- the public API ----------------------------------------------------------
-  // NE.request({ method, path, headers, body }) -> reply. `path` must be a
-  // same-machine absolute path ("/web/dataset/call_kw?...") — not a URL. The
-  // gateway decides the destination host, so the frame can only ever reach its
-  // own backend. No destination, host or credential is ever supplied by the frame.
   const request = async ({ method = 'GET', path, headers = {}, body } = {}) => {
     if (typeof path !== 'string' || path[0] !== '/' || path[1] === '/') {
       throw new TypeError('NE.request: path must be an absolute same-machine path like "/api/..."');
