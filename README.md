@@ -36,9 +36,11 @@ the sandboxed content could replace without gaining anything.
    (the one configured backend), strips credential and forwarding headers, sets
    `x-gateway-user`, and keeps backend cookies in a server-side jar.
 3. **systemd egress lockdown**: `IPAddressDeny=any` plus `allowedEgress`. Even a
-   gateway bug cannot reach the internet or resolve names outside it.
-4. **WebAuthn sign-in** with a device-bound credential (not synced or backed up)
-   and user verification; invites are split across two channels.
+   gateway bug cannot reach the internet. Loopback is limited to `127.0.0.1` and
+   `::1` (not the `127.0.0.53` resolver), so the gateway does no DNS: `target`
+   must be `http://<ip>:<port>`, which the gateway checks at startup.
+4. **WebAuthn sign-in** with user verification; credentials that report
+   themselves as synced or backup-eligible are refused (self-reported, not attested); invites are split across two channels.
 
 The **Chromium version gate** (`GW_MIN_CHROMIUM`) is a safety net, not a
 security boundary: `Sec-CH-UA` is self-reported, so a user can fake it. It stops
@@ -66,7 +68,7 @@ contexts, so run behind HTTPS in production.
 
 ```nix
 {
-  inputs.nullegress.url = "github:you/nullegress";
+  inputs.nullegress.url = "github:FraFrieFa/nullegress";
   # ...
   modules = [
     inputs.nullegress.nixosModules.default
@@ -97,8 +99,8 @@ module's audit surface small. Each service needs two hostnames on the front:
 The front must set `X-Forwarded-For` (Caddy does by default; nginx needs
 `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for`). The gateway
 trusts that header only from loopback peers and uses its last entry as the
-client address for rate limiting and the audit log. Without it, every client
-shares one rate-limit bucket.
+client address for rate limiting and the audit log. A front that passes a
+client-supplied header through unchanged lets clients pick their own address.
 
 The app frame is deliberately served from a separate origin, so even if the
 browser sandbox failed it could not read the session cookie or the shell. The
@@ -129,6 +131,3 @@ Environment: `PUBLIC_ORIGIN`, `TRUSTED_PORT`, `SERVICES` (JSON), `AUTH_DB`,
 The gateway is a single Rust binary (`src/main.rs`): tokio + axum + hyper for
 HTTP, rusqlite for state, webauthn-rs for WebAuthn. The HTML pages and the frame
 shim are compiled into it.
-
-Credentials registered by the earlier Node.js gateway are not readable by this
-version (webauthn-rs stores its own credential format); re-invite those users.

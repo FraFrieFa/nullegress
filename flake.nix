@@ -25,7 +25,7 @@
             enable = lib.mkEnableOption "the NullEgress isolation gateway";
             package = lib.mkOption {
               type = lib.types.package;
-              default = self.packages.${pkgs.system}.default;
+              default = self.packages.${pkgs.stdenv.hostPlatform.system}.default;
               description = "The NullEgress package to run.";
             };
             publicOrigin = lib.mkOption {
@@ -65,7 +65,7 @@
               (pkgs.writeShellScriptBin "nullegress-admin" ''
                 exec ${pkgs.systemd}/bin/systemd-run --quiet --wait --pipe --collect \
                   -p DynamicUser=yes -p User=nullegress -p StateDirectory=nullegress \
-                  -E AUTH_DB=/var/lib/nullegress/auth.db -E PUBLIC_ORIGIN=${cfg.publicOrigin} -E SERVICES=${lib.escapeShellArg (builtins.toJSON (lib.mapAttrs (_: s: { inherit (s) target sandboxPort sandboxOrigin; }) cfg.services))} \
+                  -E AUTH_DB=/var/lib/nullegress/auth.db -E PUBLIC_ORIGIN=${lib.escapeShellArg cfg.publicOrigin} -E SERVICES=${lib.escapeShellArg (builtins.toJSON (lib.mapAttrs (_: s: { inherit (s) target sandboxPort sandboxOrigin; }) cfg.services))} \
                   ${cfg.package}/bin/nullegress admin "$@"
               '')
             ];
@@ -103,9 +103,9 @@
                 SystemCallArchitectures = "native";
                 RestrictAddressFamilies = [ "AF_INET" "AF_INET6" ];
                 CapabilityBoundingSet = "";
-                # Egress allow-list: loopback + the configured Odoo host(s) only.
+                # Egress allow-list: 127.0.0.1/::1 (not 127.0.0.53, so no DNS) + the configured backend(s) only.
                 IPAddressDeny = "any";
-                IPAddressAllow = [ "localhost" ] ++ cfg.allowedEgress;
+                IPAddressAllow = [ "127.0.0.1/32" "::1/128" ] ++ cfg.allowedEgress;
               };
             };
             assertions = [{

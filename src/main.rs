@@ -535,13 +535,14 @@ async fn main() -> Res<()> {
         let sandbox = service["sandboxOrigin"].as_str().map_or(format!("http://127.0.0.1:{port}"), String::from);
         check_sandbox_origin(&name, &sandbox, &public)?;
         let target = Url::parse(service["target"].as_str().ok_or(format!("{name}: target"))?)?;
+        if target.scheme() != "http" || !matches!(target.host(), Some(url::Host::Ipv4(_) | url::Host::Ipv6(_))) || target.path() != "/" { return Err(format!("{name}: target must be http://<ip>:<port>").into()); }
         let host = host_of(&target);
         services.insert(name.clone(), Service { origin: sandbox, base: Url::parse(&format!("http://{host}"))?, host });
         ports.push((name, port));
     }
     let app = Arc::new(App {
         db: Mutex::new(db),
-        wa: WebauthnBuilder::new(public.host_str().ok_or("origin host")?, &public)?.rp_name("Secure Gateway").build()?,
+        wa: WebauthnBuilder::new(public.host_str().ok_or("origin host")?, &public)?.rp_name("NullEgress").build()?,
         services,
         tickets: Default::default(),
         rate: Default::default(),

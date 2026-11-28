@@ -10,7 +10,7 @@
 // backend machine. NE knows nothing about the application's routes or semantics:
 // an authenticated user may do whatever the backend lets them. This shim is NOT a
 // security control — it is served into the sandbox and the content can replace it.
-// All enforcement lives in the headers and the gateway. See RECOMMENDATION.md.
+// All enforcement lives in the headers and the gateway.
 (() => {
   // The single-use frame ticket is in the URL; scrub it so app code never sees it.
   const startUrl = new URL(location.href);
