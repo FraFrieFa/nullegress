@@ -40,12 +40,12 @@
             };
             services = lib.mkOption {
               description = "Backends to proxy. Each maps a name to the untrusted target and its sandbox port.";
-              example = { crm = { target = "http://10.0.0.2:8069"; sandboxPort = 8001; sandboxOrigin = "https://crm.sandbox.example.com"; }; };
+              example = { crm = { target = "http://10.0.0.2:8080"; sandboxPort = 8001; sandboxOrigin = "https://crm.sandbox.example.com"; }; };
               type = lib.types.attrsOf (lib.types.submodule {
                 options = {
-                  target = lib.mkOption { type = lib.types.str; description = "Upstream URL of the untrusted service (e.g. Odoo)."; };
+                  target = lib.mkOption { type = lib.types.str; description = "The untrusted backend, as http://<ip>:<port>."; };
                   sandboxPort = lib.mkOption { type = lib.types.port; description = "Loopback port for this service's sandbox origin."; };
-                  sandboxOrigin = lib.mkOption { type = lib.types.str; example = "https://odoo.sandbox.example.com"; description = "Public HTTPS origin browsers load the app frame from. A separate hostname from publicOrigin, with a TLS front forwarding to sandboxPort."; };
+                  sandboxOrigin = lib.mkOption { type = lib.types.str; example = "https://crm.sandbox.example.com"; description = "Public HTTPS origin browsers load the app frame from. A separate hostname from publicOrigin, with a TLS front forwarding to sandboxPort."; };
                 };
               });
             };
@@ -53,7 +53,7 @@
               type = lib.types.listOf lib.types.str;
               default = [ ];
               example = [ "10.0.0.2" ];
-              description = "IP addresses/CIDRs NullEgress is permitted to connect to (the Odoo host). Everything else is denied.";
+              description = "IP addresses/CIDRs NullEgress is permitted to connect to (the backends). Everything else is denied.";
             };
           };
 
@@ -105,7 +105,7 @@
             };
             assertions = [{
               assertion = cfg.allowedEgress != [ ];
-              message = "services.nullegress.allowedEgress must list the Odoo host; otherwise the gateway can reach nothing.";
+              message = "services.nullegress.allowedEgress must list the backend hosts; otherwise the gateway can reach nothing.";
             }];
           };
         };

@@ -1,8 +1,7 @@
 # NullEgress
 
-A network-isolation gateway. It serves an untrusted web frontend (e.g. Odoo)
-inside a browser sandbox that can reach only the backends you configure,
-nothing else.
+A network-isolation gateway. It serves an untrusted web frontend inside a
+browser sandbox that can reach only the backends you configure.
 
 - The frame is served from its own origin with `sandbox allow-scripts`, a
   block-all CSP and `Connection-Allowlist: ()`, so it has no network access of
@@ -13,7 +12,11 @@ nothing else.
 - The systemd unit denies all egress except loopback (`127.0.0.1`, `::1`) and
   `allowedEgress`, with no DNS.
 - Users sign in with WebAuthn and are invited by the admin.
-- Chromium only: the gateway refuses browsers below `GW_MIN_CHROMIUM` (157).
+- Chromium 157 or newer only (`GW_MIN_CHROMIUM`). The isolation depends on
+  `Connection-Allowlist`, which Firefox and Safari ignore, so the frame would
+  have full network access there. Chromium below 157 still lets a frame open a
+  connection through `<link rel=preconnect>` while it navigates. Until 157
+  reaches stable, this also refuses stable Chrome and Edge.
 
 ## Install (NixOS)
 
@@ -27,10 +30,10 @@ nothing else.
         enable = true;
         publicOrigin = "https://apps.example.com";
         allowedEgress = [ "10.0.0.2" ];
-        services.odoo = {
-          target = "http://10.0.0.2:8069";
+        services.app = {
+          target = "http://10.0.0.2:8080";
           sandboxPort = 8001;
-          sandboxOrigin = "https://odoo.sandbox.example.com";
+          sandboxOrigin = "https://app.sandbox.example.com";
         };
       };
     }
