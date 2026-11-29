@@ -15,7 +15,7 @@
         src = ./.;
         cargoLock.lockFile = ./Cargo.lock;
         nativeBuildInputs = [ pkgs.pkg-config ];
-        buildInputs = [ pkgs.openssl ];
+        buildInputs = [ pkgs.openssl pkgs.sqlite ];
       };
 
       nixosModules.default = { config, lib, pkgs, ... }:
