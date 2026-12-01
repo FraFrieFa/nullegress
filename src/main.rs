@@ -466,7 +466,9 @@ impl App {
                 let value = token();
                 db.execute("INSERT INTO sessions (hash, user_id, created, last_seen) VALUES (?, ?, ?, ?)", params![sha256(&value), user, now(), now()])?;
                 audit("login.ok", Some(&user), &id);
-                json_reply(200, json!({ "ok": true }), Some(session_cookie(&value, SESSION_MS / 1000)))
+                let services: Vec<String> = db.prepare("SELECT service FROM access WHERE user_id = ? ORDER BY service")?.query_map([&user], |r| r.get(0))?.collect::<Result<_, _>>()?;
+                let services: Vec<&String> = services.iter().filter(|s| self.services.contains_key(s.as_str())).collect();
+                json_reply(200, json!({ "ok": true, "services": services }), Some(session_cookie(&value, SESSION_MS / 1000)))
             }
             _ => Err("route".into()),
         }
