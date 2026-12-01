@@ -43,6 +43,45 @@ Put a TLS front on 443 that forwards `publicOrigin` to `listenPort` (default
 8000) and each `sandboxOrigin` to its `sandboxPort`. The front must set
 `X-Forwarded-For` itself, not pass the client's header through.
 
+## Backends on another machine
+
+Run the gateway and its backends on separate machines only over an encrypted
+link. `tunnel` sets up WireGuard and limits egress to the tunnel peers:
+
+```nix
+services.nullegress = {
+  tunnel = {
+    enable = true;
+    address = "10.100.0.1/24";
+    privateKeyFile = "/run/keys/nullegress-wg";
+    peers.odoo = { publicKey = "..."; endpoint = "192.168.1.20:51820"; address = "10.100.0.2"; };
+  };
+  services.odoo.target = "http://10.100.0.2:8069";
+};
+```
+
+The backend should listen only on its tunnel address and accept traffic only
+from the gateway's key.
+
+## Single sign-on
+
+Set `ssoSecretFile` on a service to a file holding at least 32 random bytes, and
+give the backend the same secret. Every request to that backend then carries
+
+```
+x-gateway-user:      <user>
+x-gateway-assertion: v2.<ts>.<nonce>.<session>.<sig>
+```
+
+`sig` is HMAC-SHA256 (base64url) over
+`v2\n<service>\n<user>\n<ts>\n<nonce>\n<session>\n<method>\n<path>`, and
+`session` is HMAC-SHA256 over `session\n<NE session>`, so it identifies the
+gateway session without revealing it. A backend should accept an assertion
+only within 60 seconds of `ts` and for the request it arrived with, use each
+`nonce` once for sign-in, and end its own session when a later request carries
+a different `session`. The frame cannot set either header. For Odoo,
+[odoo-ne-bridge](https://github.com/FraFrieFa/odoo-ne-bridge) implements this.
+
 ## Administration
 
 ```sh

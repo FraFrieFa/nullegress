@@ -5,6 +5,7 @@ use hyper_util::{client::legacy::{Client, connect::HttpConnector}, rt::TokioExec
 use regex::Regex;
 use rusqlite::{Connection, params, types::ValueRef};
 use serde_json::{Value, json};
+use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256};
 use std::{collections::HashMap, error::Error, net::{IpAddr, SocketAddr}, os::unix::fs::{DirBuilderExt, PermissionsExt}, sync::{Arc, LazyLock, Mutex, MutexGuard}, time::{Duration, SystemTime, UNIX_EPOCH}};
 use subtle::ConstantTimeEq;
@@ -15,7 +16,7 @@ type Res<T = Response> = Result<T, Box<dyn Error + Send + Sync>>;
 
 const FRAME_CSP: &str = "default-src 'none'; connect-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:; form-action 'none'; base-uri 'none'; frame-src 'none'; child-src 'none'; worker-src 'none'; manifest-src 'none'; sandbox allow-scripts";
 const METHODS: [&str; 7] = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"];
-const BLOCKED_REQUEST: [&str; 18] = ["host", "cookie", "connection", "content-length", "transfer-encoding", "upgrade", "te", "trailer", "proxy-authorization", "proxy-connection", "keep-alive", "expect", "forwarded", "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "x-real-ip", "x-gateway-user"];
+const BLOCKED_REQUEST: [&str; 19] = ["host", "cookie", "connection", "content-length", "transfer-encoding", "upgrade", "te", "trailer", "proxy-authorization", "proxy-connection", "keep-alive", "expect", "forwarded", "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "x-real-ip", "x-gateway-user", "x-gateway-assertion"];
 const BLOCKED_RESPONSE: [&str; 8] = ["set-cookie", "connection", "content-length", "transfer-encoding", "keep-alive", "upgrade", "trailer", "te"];
 const AUTH_PATHS: [&str; 6] = ["/auth/invite", "/auth/register/options", "/auth/register/verify", "/auth/login/options", "/auth/login/verify", "/auth/logout"];
 const MAX_BODY: usize = 20 << 20;
@@ -46,7 +47,7 @@ static REGISTER: &str = include_str!("register.html");
 static RE: LazyLock<[Regex; 5]> = LazyLock::new(|| [r"(?:^|;\s*)__Host-gw_session=([A-Za-z0-9_-]{43})(?:;|$)", r"^/s/([a-z0-9-]+)/(gw)?$", r#""([^"]*)";\s*v="(\d+)""#, r"(?i)chromium|chrome|edge", r"^[a-z0-9-]+$"].map(|r| Regex::new(r).unwrap()));
 static HEAD: LazyLock<[regex::bytes::Regex; 2]> = LazyLock::new(|| [r"(?i)<head\b[^>]*>", r"(?i-u)^(?:\xEF\xBB\xBF)?\s*<!doctype[^>]*>"].map(|r| regex::bytes::Regex::new(r).unwrap()));
 
-struct Service { origin: String, base: Url, host: String }
+struct Service { origin: String, base: Url, host: String, sso_key: Option<Vec<u8>> }
 struct Ticket { service: String, user: String, sid: String, expires: i64 }
 type Cookie = (String, String, String, Option<i64>);
 type CredentialRow = (String, String, Vec<u8>, Option<i64>, Option<i64>);
@@ -225,6 +226,21 @@ impl App {
         self.allows(&user.id, service).then_some(ticket)
     }
 
+    fn identity(&self, service: &str, user: &str, sid: &str, method: &str, path: &str) -> Vec<(String, String)> {
+        let mut headers = vec![("x-gateway-user".into(), user.into())];
+        if let Some(key) = &self.services[service].sso_key {
+            let mac = |data: String| {
+                let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("hmac key");
+                mac.update(data.as_bytes());
+                B64URL.encode(mac.finalize().into_bytes())
+            };
+            let (ts, nonce, session) = (now() / 1000, B64URL.encode(rand::random::<[u8; 16]>()), mac(format!("session\n{sid}")));
+            let sig = mac(format!("v2\n{service}\n{user}\n{ts}\n{nonce}\n{session}\n{method}\n{path}"));
+            headers.push(("x-gateway-assertion".into(), format!("v2.{ts}.{nonce}.{session}.{sig}")));
+        }
+        headers
+    }
+
     async fn to_machine(&self, service: &str, sid: &str, method: &str, path: &str, headers: Vec<(String, String)>, body: Bytes) -> Res<(StatusCode, HeaderMap, Bytes)> {
         let target = &self.services[service];
         let mut jar = load_jar(&lock(&self.db), sid, service);
@@ -302,7 +318,7 @@ impl App {
             if !RE[4].is_match(&name) || value.contains(['\r', '\n']) { return Err("header".into()); }
             if !BLOCKED_REQUEST.contains(&name.as_str()) { headers.push((name, value.to_string())); }
         }
-        headers.push(("x-gateway-user".into(), user.name.clone()));
+        headers.extend(self.identity(name, &user.name, &user.sid, method, path));
         let body = Limited::new(req.into_body(), MAX_BODY).collect().await?.to_bytes();
         let Ok((status, response, body)) = self.to_machine(name, &user.sid, method, path, headers, body).await else { return Ok(reply(502, &[], "")) };
         let safe: serde_json::Map<_, _> = response.keys().filter(|k| !BLOCKED_RESPONSE.contains(&k.as_str()))
@@ -339,7 +355,7 @@ impl App {
     async fn follow(&self, name: &str, ticket: &Ticket, mut path: String) -> Res<(StatusCode, HeaderMap, Bytes)> {
         let base = &self.services[name].base;
         for hop in 0.. {
-            let reply = self.to_machine(name, &ticket.sid, "GET", &path, vec![("x-gateway-user".into(), ticket.user.clone())], Bytes::new()).await?;
+            let reply = self.to_machine(name, &ticket.sid, "GET", &path, self.identity(name, &ticket.user, &ticket.sid, "GET", &path), Bytes::new()).await?;
             let next = header(&reply.1, "location").and_then(|l| base.join(l).ok()).filter(|_| reply.0.is_redirection() && hop < 5);
             let Some(next) = next.filter(|n| host_of(n) == host_of(base)) else { return Ok(reply) };
             let next = format!("{}{}", next.path(), next.query().map(|q| format!("?{q}")).unwrap_or_default());
@@ -538,7 +554,15 @@ async fn main() -> Res<()> {
         let target = Url::parse(service["target"].as_str().ok_or(format!("{name}: target"))?)?;
         if target.scheme() != "http" || !matches!(target.host(), Some(url::Host::Ipv4(_) | url::Host::Ipv6(_))) || target.path() != "/" { return Err(format!("{name}: target must be http://<ip>:<port>").into()); }
         let host = host_of(&target);
-        services.insert(name.clone(), Service { origin: sandbox, base: Url::parse(&format!("http://{host}"))?, host });
+        let sso_key = match service["ssoSecretFile"].as_str() {
+            Some(path) => {
+                let key = std::fs::read_to_string(path).map_err(|e| format!("{name}: ssoSecretFile: {e}"))?.trim().as_bytes().to_vec();
+                if key.len() < 32 { return Err(format!("{name}: ssoSecretFile must hold at least 32 bytes").into()); }
+                Some(key)
+            }
+            None => None,
+        };
+        services.insert(name.clone(), Service { origin: sandbox, base: Url::parse(&format!("http://{host}"))?, host, sso_key });
         ports.push((name, port));
     }
     let app = Arc::new(App {
