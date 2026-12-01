@@ -50,15 +50,20 @@ const encode = value => {
 };
 const decode = value => JSON.parse(new TextDecoder().decode(Uint8Array.from(atob(value), char => char.charCodeAt(0))));
 
-document.getElementById('logout').addEventListener('click', async () => {
+const signOut = async () => {
   await fetch('/auth/logout', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
   location.assign('/login');
-});
+};
+document.getElementById('logout').addEventListener('click', signOut);
 
 window.addEventListener('message', async event => {
   if (event.source !== frame.contentWindow) return;
   const message = event.data;
   if (typeof message !== 'object' || message === null || message.gw !== 1) return;
+  if (message.logout === true) {
+    signOut();
+    return;
+  }
   if (typeof message.nav === 'string') {
     if (message.nav[0] === '/' && message.nav[1] !== '/' && !/[\s\\]/.test(message.nav)) {
       location.assign(`${location.pathname}?app=${encodeURIComponent(message.nav)}`);
